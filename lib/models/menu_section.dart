@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+// 👇 FIXED: Removed 'const' here
 enum MenuSection {
   sale,
   purchase,
   vouchers,
+  StockTransfer,
   accounts,
   reports,
   management,
@@ -19,6 +21,8 @@ extension MenuSectionExt on MenuSection {
         return 'Purchase';
       case MenuSection.vouchers:
         return 'Vouchers';
+      case MenuSection.StockTransfer:
+        return 'Stock Transfer'; // 👈 FIXED: Changed ':' to ';'
       case MenuSection.accounts:
         return 'Accounts';
       case MenuSection.reports:
@@ -38,6 +42,8 @@ extension MenuSectionExt on MenuSection {
         return Icons.shopping_bag;
       case MenuSection.vouchers:
         return Icons.receipt;
+      case MenuSection.StockTransfer:
+        return Icons.swap_horiz; 
       case MenuSection.accounts:
         return Icons.account_balance_wallet;
       case MenuSection.reports:
@@ -57,6 +63,8 @@ extension MenuSectionExt on MenuSection {
         return Colors.orange;
       case MenuSection.vouchers:
         return Colors.blue;
+      case MenuSection.StockTransfer:
+        return Colors.cyan; 
       case MenuSection.accounts:
         return Colors.purple;
       case MenuSection.reports:

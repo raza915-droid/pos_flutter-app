@@ -1,8 +1,6 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Product {
   final String id;
@@ -91,71 +89,90 @@ class Product {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'company': company,
-    'category': category,
-    'brand': brand,
-    'subCategory': subCategory,
-    'productName': productName,
-    'packing': packing,
-    'purchasePrice': purchasePrice,
-    'wholesalePrice': wholesalePrice,
-    'salePrice': salePrice,
-    'retailPrice': retailPrice,
-    'unitPrice': unitPrice,
-    'unitCost': unitCost,
-    'productCode': productCode,
-    'shortStock': shortStock,
-    'stockQuantity': stockQuantity,
-    'profitRatio': profitRatio,
-    'productPicture': productPicture,
-    'status': status,
-  };
+  Map<String, dynamic> toApi() => {
+        'ProductID': id,
+        'Company': company,
+        'CategoryName': category,
+        'Brand': brand,
+        'SubCategory': subCategory,
+        'ProductName': productName,
+        'Packing': packing,
+        'PPrice': purchasePrice,
+        'SPrice': salePrice,
+        'WholesalePrice': wholesalePrice,
+        'Retail': retailPrice,
+        'UnitPrice': unitPrice,
+        'UnitCost': unitCost,
+        'PCode': productCode,
+        'ShortStock': shortStock,
+        'Stock': stockQuantity,
+        'ProfitRatio': profitRatio,
+        'Image': productPicture,
+        'StatusName': status,
+      };
 
-  factory Product.fromJson(Map<String, dynamic> json) => Product(
-    id: (json['id'] ?? '').toString(),
-    company: (json['company'] ?? '').toString(),
-    category: (json['category'] ?? '').toString(),
-    brand: (json['brand'] ?? '').toString(),
-    subCategory: (json['subCategory'] ?? '').toString(),
-    productName: (json['productName'] ?? '').toString(),
-    packing: (json['packing'] ?? '').toString(),
-    purchasePrice: (json['purchasePrice'] is num)
-      ? (json['purchasePrice'] as num).toDouble()
-      : double.tryParse((json['purchasePrice'] ?? '0').toString()) ?? 0,
-    wholesalePrice: (json['wholesalePrice'] is num)
-      ? (json['wholesalePrice'] as num).toDouble()
-      : double.tryParse((json['wholesalePrice'] ?? '0').toString()) ?? 0,
-    salePrice: (json['salePrice'] is num)
-      ? (json['salePrice'] as num).toDouble()
-      : double.tryParse((json['salePrice'] ?? '0').toString()) ?? 0,
-    retailPrice: (json['retailPrice'] is num)
-      ? (json['retailPrice'] as num).toDouble()
-      : double.tryParse((json['retailPrice'] ?? '0').toString()) ?? 0,
-    unitPrice: (json['unitPrice'] is num)
-      ? (json['unitPrice'] as num).toDouble()
-      : double.tryParse((json['unitPrice'] ?? '0').toString()) ?? 0,
-    unitCost: (json['unitCost'] is num)
-      ? (json['unitCost'] as num).toDouble()
-      : double.tryParse((json['unitCost'] ?? '0').toString()) ?? 0,
-    productCode: (json['productCode'] ?? '').toString(),
-    shortStock: (json['shortStock'] is num)
-      ? (json['shortStock'] as num).toInt()
-      : int.tryParse((json['shortStock'] ?? '0').toString()) ?? 0,
-    stockQuantity: (json['stockQuantity'] is num)
-      ? (json['stockQuantity'] as num).toInt()
-      : int.tryParse((json['stockQuantity'] ?? '0').toString()) ?? 0,
-    profitRatio: (json['profitRatio'] is num)
-      ? (json['profitRatio'] as num).toDouble()
-      : double.tryParse((json['profitRatio'] ?? '0').toString()) ?? 0,
-    productPicture: json['productPicture'] as String?,
-    status: (json['status'] ?? 'Active').toString(),
-  );
+  factory Product.fromApi(Map<String, dynamic> json) {
+    double asDouble(dynamic v) =>
+        (v is num) ? v.toDouble() : double.tryParse((v ?? '0').toString()) ?? 0;
+    int asInt(dynamic v) =>
+        (v is num) ? v.toInt() : int.tryParse((v ?? '0').toString()) ?? 0;
+    return Product(
+      //id: (json['ProductID'] ?? '').toString(),
+      id: (json['ProductID'] ?? json['id'] ?? '').toString(), 
+      company: (json['Company'] ?? '').toString(),
+      category: (json['CategoryName'] ?? '').toString(),
+      brand: (json['Brand'] ?? '').toString(),
+      subCategory: (json['SubCategory'] ?? '').toString(),
+      productName: (json['ProductName'] ?? '').toString(),
+      packing: (json['Packing'] ?? '').toString(),
+      purchasePrice: asDouble(json['PPrice']),
+      wholesalePrice: asDouble(json['WholesalePrice']),
+      salePrice: asDouble(json['SPrice']),
+      retailPrice: asDouble(json['Retail']),
+      unitPrice: asDouble(json['UnitPrice']),
+      unitCost: asDouble(json['UnitCost']),
+      productCode: (json['PCode'] ?? '').toString(),
+      shortStock: asInt(json['ShortStock']),
+      stockQuantity: asInt(json['Stock']),
+      profitRatio: asDouble(json['ProfitRatio']),
+      productPicture: json['Image'] as String?,
+      status: (json['StatusName'] ?? 'Active').toString(),
+    );
+  }
+}
+
+class _FormRow extends StatelessWidget {
+  final List<Widget> children;
+
+  const _FormRow({required this.children});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 520) {
+          return Row(children: children);
+        }
+        final fields = [
+          for (final child in children)
+            if (child is Expanded) child.child,
+        ];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var i = 0; i < fields.length; i++) ...[
+              if (i > 0) const SizedBox(height: 16),
+              fields[i],
+            ],
+          ],
+        );
+      },
+    );
+  }
 }
 
 class ProductCatalogPage extends StatefulWidget {
-  const ProductCatalogPage({Key? key}) : super(key: key);
+  const ProductCatalogPage({super.key});
 
   @override
   State<ProductCatalogPage> createState() => _ProductCatalogPageState();
@@ -167,7 +184,6 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
 
-  // Form Controllers
   final TextEditingController _productNameController = TextEditingController();
   final TextEditingController _packingController = TextEditingController();
   final TextEditingController _purchasePriceController = TextEditingController();
@@ -180,27 +196,18 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
   final TextEditingController _shortStockController = TextEditingController();
   final TextEditingController _profitRatioController = TextEditingController();
 
-  // Dropdown selections
   String? _selectedCompany;
   String? _selectedCategory;
   String? _selectedBrand;
   String? _selectedSubCategory;
   String? _selectedStatus = 'Active';
 
-  // Reference lists loaded from persisted master tables
   List<String> companies = [];
   List<String> categories = [];
   List<String> brands = [];
   List<String> subCategories = [];
   final List<String> statuses = ['Active', 'In-Active'];
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService = BusinessContextService();
-  static const String _productsStorageKey = 'products';
-  static const String _companiesStorageKey = 'companies';
-  static const String _categoriesStorageKey = 'categories';
-  static const String _brandsStorageKey = 'brands';
-  static const String _subcategoriesStorageKey = 'subcategories';
-  bool _isPersistenceInitialized = false;
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -209,131 +216,101 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
   }
 
   Future<void> _initializePageData() async {
-    await _ensurePersistenceInitialized();
     await _loadProducts();
     await _loadReferenceData();
   }
 
-  Future<void> _ensurePersistenceInitialized() async {
-    if (_isPersistenceInitialized) {
-      return;
-    }
-    await _persistenceService.init();
-    _isPersistenceInitialized = true;
-  }
-
   Future<void> _loadProducts() async {
-    await _ensurePersistenceInitialized();
-    final scopedKey = await _businessContextService.scopedKey(_productsStorageKey);
-
-    final rawProducts = _persistenceService.loadString(scopedKey);
-    final loadedProducts = <Product>[];
-
-    if (rawProducts != null && rawProducts.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawProducts);
-        if (decoded is List) {
-          for (final item in decoded) {
-            if (item is Map) {
-              try {
-                loadedProducts.add(
-                  Product.fromJson(Map<String, dynamic>.from(item)),
-                );
-              } catch (_) {
-                // Skip malformed records instead of failing entire load.
-              }
-            }
-          }
-        }
-      } catch (_) {
-        // Keep empty list when stored JSON is invalid.
+    try {
+      final data = await _apiClient.get('/products');
+      final loadedProducts = (data as List)
+          .map((json) =>
+              Product.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) {
+        return;
       }
+      setState(() {
+        products = loadedProducts;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load products: ${e.message}')),
+      );
     }
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      products = loadedProducts;
-    });
-  }
-
-  Future<void> _saveProducts() async {
-    await _ensurePersistenceInitialized();
-    final scopedKey = await _businessContextService.scopedKey(_productsStorageKey);
-
-    await _persistenceService.saveString(
-      scopedKey,
-      jsonEncode(products.map((product) => product.toJson()).toList()),
-    );
   }
 
   Future<void> _loadReferenceData() async {
-    await _ensurePersistenceInitialized();
-    final companiesKey = await _businessContextService.scopedKey(_companiesStorageKey);
-    final categoriesKey = await _businessContextService.scopedKey(_categoriesStorageKey);
-    final brandsKey = await _businessContextService.scopedKey(_brandsStorageKey);
-    final subcategoriesKey =
-        await _businessContextService.scopedKey(_subcategoriesStorageKey);
+    try {
+      final results = await Future.wait([
+        _apiClient.get('/companies'),
+        _apiClient.get('/categories'),
+        _apiClient.get('/brands'),
+        _apiClient.get('/subcategories'),
+      ]);
 
-    final loadedCompanies = await _persistenceService
-        .loadList<Map<String, dynamic>>(
-      companiesKey,
-      (json) => json,
-    );
-    final loadedCategories = await _persistenceService
-        .loadList<Map<String, dynamic>>(
-      categoriesKey,
-      (json) => json,
-    );
-    final loadedBrands = await _persistenceService.loadList<Map<String, dynamic>>(
-      brandsKey,
-      (json) => json,
-    );
-    final loadedSubcategories = await _persistenceService
-        .loadList<Map<String, dynamic>>(
-      subcategoriesKey,
-      (json) => json,
-    );
+      String nameOf(dynamic item, String key) =>
+          ((item as Map)[key] ?? '').toString().trim();
 
-    if (!mounted) {
-      return;
+      final loadedCompanies = (results[0] as List)
+          .map((item) => nameOf(item, 'CompanyName'))
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList();
+      final loadedCategories = (results[1] as List)
+          .map((item) => nameOf(item, 'CategoryName'))
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList();
+      final loadedBrands = (results[2] as List)
+          .map((item) => nameOf(item, 'BrandName'))
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList();
+      final loadedSubcategories = (results[3] as List)
+          .map((item) => nameOf(item, 'SubcategoryName'))
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList();
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        companies = loadedCompanies;
+        categories = loadedCategories;
+        brands = loadedBrands;
+        subCategories = loadedSubcategories;
+
+        if (_selectedCompany != null && !companies.contains(_selectedCompany)) {
+          _selectedCompany = null;
+        }
+        if (_selectedCategory != null &&
+            !categories.contains(_selectedCategory)) {
+          _selectedCategory = null;
+        }
+        if (_selectedBrand != null && !brands.contains(_selectedBrand)) {
+          _selectedBrand = null;
+        }
+        if (_selectedSubCategory != null &&
+            !subCategories.contains(_selectedSubCategory)) {
+          _selectedSubCategory = null;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(
+                'Failed to load company/category/brand data: ${e.message}')),
+      );
     }
-
-    setState(() {
-      companies = loadedCompanies
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toList();
-      categories = loadedCategories
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toList();
-      brands = loadedBrands
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toList();
-      subCategories = loadedSubcategories
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toList();
-
-      // Reset selections if they are not valid in current master data.
-      if (_selectedCompany != null && !companies.contains(_selectedCompany)) {
-        _selectedCompany = null;
-      }
-      if (_selectedCategory != null && !categories.contains(_selectedCategory)) {
-        _selectedCategory = null;
-      }
-      if (_selectedBrand != null && !brands.contains(_selectedBrand)) {
-        _selectedBrand = null;
-      }
-      if (_selectedSubCategory != null &&
-          !subCategories.contains(_selectedSubCategory)) {
-        _selectedSubCategory = null;
-      }
-    });
   }
 
   @override
@@ -397,9 +374,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
         _unitPriceController.text = calculatedUnitPrice.toStringAsFixed(2);
         _unitCostController.text = calculatedUnitCost.toStringAsFixed(2);
       }
-    } catch (e) {
-      // If parsing fails, keep existing values
-    }
+    } catch (e) {}
   }
 
   void _addProduct() {
@@ -432,8 +407,10 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
     showDialog(
       context: context,
       builder: (context) => Dialog(
+        insetPadding:
+            const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         child: Container(
-          width: 1000,
+          width: Responsive.dialogWidth(context, 1000),
           constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.9),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
@@ -441,7 +418,6 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
           ),
           child: Column(
             children: [
-              // Header
               Container(
                 decoration: BoxDecoration(
                   color: Colors.blue.shade700,
@@ -454,12 +430,16 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      isEdit ? 'Edit Product' : 'Add Product',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
+                    Expanded(
+                      child: Text(
+                        isEdit ? 'Edit Product' : 'Add Product',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                     IconButton(
@@ -469,51 +449,28 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                   ],
                 ),
               ),
-              // Content
               Expanded(
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
+                  padding: EdgeInsets.all(
+                      Responsive.value(context, mobile: 16.0, desktop: 24.0)),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Row 1: Company, Category, Brand, Sub Category
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Company',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Company', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
-                                  initialValue: _selectedCompany,
+                                  isExpanded: true,
+                                  initialValue: companies.contains(_selectedCompany) ? _selectedCompany : null,
                                   hint: const Text('Select Company'),
-                                  items: companies.map((company) {
-                                    return DropdownMenuItem(
-                                      value: company,
-                                      child: Text(company),
-                                    );
-                                  }).toList(),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _selectedCompany = value;
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  items: companies.map((company) => DropdownMenuItem(value: company, child: Text(company))).toList(),
+                                  onChanged: (value) => setState(() => _selectedCompany = value),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -523,37 +480,15 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Category',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Category', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
-                                  initialValue: _selectedCategory,
+                                  isExpanded: true,
+                                  initialValue: categories.contains(_selectedCategory) ? _selectedCategory : null,
                                   hint: const Text('Select Category'),
-                                  items: categories.map((category) {
-                                    return DropdownMenuItem(
-                                      value: category,
-                                      child: Text(category),
-                                    );
-                                  }).toList(),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _selectedCategory = value;
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  items: categories.map((category) => DropdownMenuItem(value: category, child: Text(category))).toList(),
+                                  onChanged: (value) => setState(() => _selectedCategory = value),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -563,37 +498,15 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Brand',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Brand', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
-                                  initialValue: _selectedBrand,
+                                  isExpanded: true,
+                                  initialValue: brands.contains(_selectedBrand) ? _selectedBrand : null,
                                   hint: const Text('Select Brand'),
-                                  items: brands.map((brand) {
-                                    return DropdownMenuItem(
-                                      value: brand,
-                                      child: Text(brand),
-                                    );
-                                  }).toList(),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _selectedBrand = value;
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  items: brands.map((brand) => DropdownMenuItem(value: brand, child: Text(brand))).toList(),
+                                  onChanged: (value) => setState(() => _selectedBrand = value),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -603,37 +516,15 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Sub Category',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Sub Category', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
-                                  initialValue: _selectedSubCategory,
+                                  isExpanded: true,
+                                  initialValue: subCategories.contains(_selectedSubCategory) ? _selectedSubCategory : null,
                                   hint: const Text('Select Sub Category'),
-                                  items: subCategories.map((subCategory) {
-                                    return DropdownMenuItem(
-                                      value: subCategory,
-                                      child: Text(subCategory),
-                                    );
-                                  }).toList(),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _selectedSubCategory = value;
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  items: subCategories.map((subCategory) => DropdownMenuItem(value: subCategory, child: Text(subCategory))).toList(),
+                                  onChanged: (value) => setState(() => _selectedSubCategory = value),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -641,33 +532,17 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                         ],
                       ),
                       const SizedBox(height: 20),
-                      // Row 2: Product Name, Product Code, Packing, Status
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Product Name',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Product Name', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _productNameController,
-                                  decoration: InputDecoration(
-                                    hintText: 'Enter product name',
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  decoration: InputDecoration(hintText: 'Enter product name', border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -677,26 +552,11 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Product Code',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Product Code', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _productCodeController,
-                                  decoration: InputDecoration(
-                                    hintText: 'Barcode',
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  decoration: InputDecoration(hintText: 'Barcode', border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -706,32 +566,13 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Packing',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Packing', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _packingController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _calculatePrices();
-                                    });
-                                  },
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                  onChanged: (value) => setState(() => _calculatePrices()),
                                 ),
                               ],
                             ),
@@ -741,36 +582,14 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Status',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Status', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
+                                  isExpanded: true,
                                   initialValue: _selectedStatus,
-                                  items: statuses.map((status) {
-                                    return DropdownMenuItem(
-                                      value: status,
-                                      child: Text(status),
-                                    );
-                                  }).toList(),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _selectedStatus = value;
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  items: statuses.map((status) => DropdownMenuItem(value: status, child: Text(status))).toList(),
+                                  onChanged: (value) => setState(() => _selectedStatus = value),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                 ),
                               ],
                             ),
@@ -778,39 +597,19 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                         ],
                       ),
                       const SizedBox(height: 20),
-                      // Row 3: Purchase Price, Unit Cost, Sale Price, Unit Price
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Purchase Price',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Purchase Price', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _purchasePriceController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _calculatePrices();
-                                    });
-                                  },
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                  onChanged: (value) => setState(() => _calculatePrices()),
                                 ),
                               ],
                             ),
@@ -820,31 +619,13 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Unit Cost',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: Colors.orange,
-                                  ),
-                                ),
+                                const Text('Unit Cost', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.orange)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _unitCostController,
                                   readOnly: true,
-                                  decoration: InputDecoration(
-                                    filled: true,
-                                    fillColor: Colors.grey.shade100,
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
+                                  decoration: InputDecoration(filled: true, fillColor: Colors.grey.shade100, border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                 ),
                               ],
                             ),
@@ -854,32 +635,13 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Sale Price',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Sale Price', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _salePriceController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
-                                  onChanged: (value) {
-                                    setState(() {
-                                      _calculatePrices();
-                                    });
-                                  },
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                  onChanged: (value) => setState(() => _calculatePrices()),
                                 ),
                               ],
                             ),
@@ -889,31 +651,13 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Unit Price',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: Colors.orange,
-                                  ),
-                                ),
+                                const Text('Unit Price', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.orange)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _unitPriceController,
                                   readOnly: true,
-                                  decoration: InputDecoration(
-                                    filled: true,
-                                    fillColor: Colors.grey.shade100,
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
+                                  decoration: InputDecoration(filled: true, fillColor: Colors.grey.shade100, border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                 ),
                               ],
                             ),
@@ -921,34 +665,18 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                         ],
                       ),
                       const SizedBox(height: 20),
-                      // Row 4: Wholesale Price, Retail Price, Short Stock, Profit Ratio
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Wholesale Price',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Wholesale Price', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _wholesalePriceController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                 ),
                               ],
                             ),
@@ -958,27 +686,12 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Retail Price',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Retail Price', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _retailPriceController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                 ),
                               ],
                             ),
@@ -988,25 +701,11 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Short Stock',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Short Stock', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _shortStockController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                                   keyboardType: TextInputType.number,
                                 ),
                               ],
@@ -1017,27 +716,12 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'Profit Ratio (%)',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
+                                const Text('Profit Ratio (%)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                                 const SizedBox(height: 8),
                                 TextField(
                                   controller: _profitRatioController,
-                                  decoration: InputDecoration(
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                  ),
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(decimal: true),
+                                  decoration: InputDecoration(border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)), contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                 ),
                               ],
                             ),
@@ -1048,26 +732,21 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                   ),
                 ),
               ),
-              // Footer
               Container(
-                decoration: BoxDecoration(
-                  border: Border(top: BorderSide(color: Colors.grey.shade300)),
-                ),
+                decoration: BoxDecoration(border: Border(top: BorderSide(color: Colors.grey.shade300))),
                 padding: const EdgeInsets.all(16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 12,
+                  runSpacing: 8,
                   children: [
                     TextButton(
                       onPressed: () => Navigator.pop(context),
                       child: const Text('Cancel'),
                     ),
-                    const SizedBox(width: 12),
                     ElevatedButton(
                       onPressed: () async {
-                        // Calculate Unit Price and Unit Cost based on packing
                         _calculatePrices();
-
-                        // Validate required fields
                         if (_productNameController.text.trim().isEmpty ||
                             _selectedCompany == null ||
                             _selectedCategory == null ||
@@ -1075,103 +754,57 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             _selectedSubCategory == null ||
                             _productCodeController.text.trim().isEmpty) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('Please fill all required fields'),
-                            ),
+                            const SnackBar(content: Text('Please fill all required fields')),
                           );
                           return;
                         }
 
                         try {
-                          if (isEdit && _editingProduct != null) {
-                            final index = products.indexWhere(
-                              (product) => product.id == _editingProduct!.id,
-                            );
-                            if (index != -1) {
-                              setState(() {
-                                products[index] = _editingProduct!.copyWith(
-                                  productName: _productNameController.text.trim(),
-                                  packing: _packingController.text.trim(),
-                                  purchasePrice: double.parse(_purchasePriceController.text),
-                                  wholesalePrice:
-                                      double.parse(_wholesalePriceController.text),
-                                  salePrice: double.parse(_salePriceController.text),
-                                  retailPrice: double.parse(_retailPriceController.text),
-                                  unitPrice: double.parse(_unitPriceController.text),
-                                  unitCost: double.parse(_unitCostController.text),
-                                  productCode: _productCodeController.text.trim(),
-                                  shortStock: int.parse(_shortStockController.text),
-                                  profitRatio: double.parse(_profitRatioController.text),
-                                  company: _selectedCompany!,
-                                  category: _selectedCategory!,
-                                  brand: _selectedBrand!,
-                                  subCategory: _selectedSubCategory!,
-                                  status: _selectedStatus!,
-                                );
-                              });
-                              await _saveProducts();
-                              if (!context.mounted) {
-                                return;
-                              }
-                            }
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                  content: Text('Product updated successfully')),
-                            );
-                          } else {
-                            final newProduct = Product(
-                              id: DateTime.now().millisecondsSinceEpoch.toString(),
-                              company: _selectedCompany!,
-                              category: _selectedCategory!,
-                              brand: _selectedBrand!,
-                              subCategory: _selectedSubCategory!,
-                              productName: _productNameController.text.trim(),
-                              packing: _packingController.text.trim(),
-                              purchasePrice: double.parse(_purchasePriceController.text),
-                              wholesalePrice:
-                                  double.parse(_wholesalePriceController.text),
-                              salePrice: double.parse(_salePriceController.text),
-                              retailPrice: double.parse(_retailPriceController.text),
-                              unitPrice: double.parse(_unitPriceController.text),
-                              unitCost: double.parse(_unitCostController.text),
-                              productCode: _productCodeController.text.trim(),
-                              shortStock: int.parse(_shortStockController.text),
-                              profitRatio: double.parse(_profitRatioController.text),
-                              status: _selectedStatus!,
-                            );
-                            setState(() {
-                              products.add(newProduct);
-                            });
-                            await _saveProducts();
-                            if (!context.mounted) {
-                              return;
-                            }
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                  content: Text('Product added successfully')),
-                            );
-                          }
-                          if (!context.mounted) {
-                            return;
-                          }
-                          Navigator.pop(context);
-                        } catch (e) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Invalid input values')),
+                          final draft = Product(
+                            id: _editingProduct?.id ?? '',
+                            company: _selectedCompany!,
+                            category: _selectedCategory!,
+                            brand: _selectedBrand!,
+                            subCategory: _selectedSubCategory!,
+                            productName: _productNameController.text.trim(),
+                            packing: _packingController.text.trim(),
+                            purchasePrice: double.parse(_purchasePriceController.text),
+                            wholesalePrice: double.parse(_wholesalePriceController.text),
+                            salePrice: double.parse(_salePriceController.text),
+                            retailPrice: double.parse(_retailPriceController.text),
+                            unitPrice: double.parse(_unitPriceController.text),
+                            unitCost: double.parse(_unitCostController.text),
+                            productCode: _productCodeController.text.trim(),
+                            shortStock: int.parse(_shortStockController.text),
+                            profitRatio: double.parse(_profitRatioController.text),
+                            status: _selectedStatus!,
                           );
+
+                          if (isEdit && _editingProduct != null) {
+                            await _apiClient.put('/products/${_editingProduct!.id}', body: draft.toApi());
+                            await _loadProducts();
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Product updated successfully')));
+                          } else {
+                            await _apiClient.post('/products', body: draft.toApi());
+                            await _loadProducts();
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Product added successfully')));
+                          }
+                          if (!context.mounted) return;
+                          Navigator.pop(context);
+                        } on ApiException catch (e) {
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed to save product: ${e.message}')));
+                        } catch (e) {
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Invalid input values')));
                         }
                       },
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.blue.shade700,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 32,
-                          vertical: 12,
-                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 12),
                       ),
-                      child: Text(
-                        isEdit ? 'Update Product' : 'Add Product',
-                        style: const TextStyle(color: Colors.white),
-                      ),
+                      child: Text(isEdit ? 'Update Product' : 'Add Product', style: const TextStyle(color: Colors.white)),
                     ),
                   ],
                 ),
@@ -1188,9 +821,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Delete Product'),
-        content: Text(
-          'Are you sure you want to delete "${product.productName}"? This action cannot be undone.',
-        ),
+        content: Text('Are you sure you want to delete "${product.productName}"? This action cannot be undone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -1198,21 +829,19 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                products.removeWhere((p) => p.id == product.id);
-              });
-              await _saveProducts();
-              if (!context.mounted) {
+              try {
+                await _apiClient.delete('/products/${product.id}');
+                await _loadProducts();
+              } on ApiException catch (e) {
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed to delete product: ${e.message}')));
                 return;
               }
+              if (!context.mounted) return;
               Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Product deleted successfully')),
-              );
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Product deleted successfully')));
             },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-            ),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             child: const Text('Delete'),
           ),
         ],
@@ -1227,18 +856,17 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Product Catalog')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Header with title and add button
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
-                const Text(
-                  'Products',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                ),
+                const Text('Products', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
                 ElevatedButton.icon(
                   onPressed: _addProduct,
                   icon: const Icon(Icons.add),
@@ -1247,7 +875,6 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
               ],
             ),
             const SizedBox(height: 16),
-            // Search bar
             TextField(
               controller: _searchController,
               decoration: InputDecoration(
@@ -1258,57 +885,32 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                         icon: const Icon(Icons.clear),
                         onPressed: () {
                           _searchController.clear();
-                          setState(() {
-                            _searchQuery = '';
-                          });
+                          setState(() => _searchQuery = '');
                         },
                       )
                     : null,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               ),
-              onChanged: (value) {
-                setState(() {
-                  _searchQuery = value;
-                });
-              },
+              onChanged: (value) => setState(() => _searchQuery = value),
             ),
             const SizedBox(height: 16),
-            // Product count
             Text(
               'Total Products: ${filteredProducts.length}${_searchQuery.isNotEmpty ? ' (${products.length} total)' : ''}',
-              style: TextStyle(
-                fontSize: 14,
-                color: Colors.grey.shade600,
-              ),
+              style: TextStyle(fontSize: 14, color: Colors.grey.shade600),
             ),
             const SizedBox(height: 12),
-            // Product table
             Expanded(
               child: filteredProducts.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(
-                            Icons.inventory_2,
-                            size: 64,
-                            color: Colors.grey.shade400,
-                          ),
+                          Icon(Icons.inventory_2, size: 64, color: Colors.grey.shade400),
                           const SizedBox(height: 16),
                           Text(
-                            _searchQuery.isNotEmpty
-                                ? 'No products found matching "$_searchQuery"'
-                                : 'No products yet',
-                            style: TextStyle(
-                              fontSize: 16,
-                              color: Colors.grey.shade600,
-                            ),
+                            _searchQuery.isNotEmpty ? 'No products found matching "$_searchQuery"' : 'No products yet',
+                            style: TextStyle(fontSize: 16, color: Colors.grey.shade600),
                             textAlign: TextAlign.center,
                           ),
                           const SizedBox(height: 16),
@@ -1322,116 +924,40 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                       ),
                     )
                   : SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
+                      child: HorizontalScrollTable(
+                      minWidth: 1100,
                       child: DataTable(
                         columnSpacing: 16,
-                        headingRowColor: WidgetStateProperty.all(
-                          Colors.blue.shade100,
-                        ),
+                        headingRowColor: WidgetStateProperty.all(Colors.blue.shade100),
                         columns: const [
-                          DataColumn(
-                            label: Text(
-                              'Product Name',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Code',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Company',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Category',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Brand',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Purchase Price',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Sale Price',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Stock',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Status',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DataColumn(
-                            label: Text(
-                              'Actions',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
+                          DataColumn(label: Text('Product Name', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Code', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Company', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Category', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Brand', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Purchase Price', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Sale Price', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Stock', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Status', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Actions', style: TextStyle(fontWeight: FontWeight.bold))),
                         ],
                         rows: filteredProducts.map((product) {
                           return DataRow(
-                            color: WidgetStateProperty.all(
-                              product.status == 'Active'
-                                  ? Colors.green.shade50
-                                  : Colors.red.shade50,
-                            ),
+                            color: WidgetStateProperty.all(product.status == 'Active' ? Colors.green.shade50 : Colors.red.shade50),
                             cells: [
                               DataCell(Text(product.productName)),
                               DataCell(Text(product.productCode)),
                               DataCell(Text(product.company)),
                               DataCell(Text(product.category)),
                               DataCell(Text(product.brand)),
-                              DataCell(
-                                Text(
-                                  'PKR ${product.purchasePrice.toStringAsFixed(2)}',
-                                  style: const TextStyle(color: Colors.orange),
-                                ),
-                              ),
-                              DataCell(
-                                Text(
-                                  'PKR ${product.salePrice.toStringAsFixed(2)}',
-                                  style: const TextStyle(
-                                    color: Colors.green,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
+                              DataCell(Text('PKR ${product.purchasePrice.toStringAsFixed(2)}', style: const TextStyle(color: Colors.orange))),
+                              DataCell(Text('PKR ${product.salePrice.toStringAsFixed(2)}', style: const TextStyle(color: Colors.green, fontWeight: FontWeight.bold))),
                               DataCell(Text('${product.shortStock}')),
                               DataCell(
                                 Chip(
-                                  label: Text(
-                                    product.status,
-                                    style: const TextStyle(color: Colors.white),
-                                  ),
-                                  backgroundColor: product.status == 'Active'
-                                      ? Colors.green
-                                      : Colors.red,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 4,
-                                  ),
+                                  label: Text(product.status, style: const TextStyle(color: Colors.white)),
+                                  backgroundColor: product.status == 'Active' ? Colors.green : Colors.red,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                                 ),
                               ),
                               DataCell(
@@ -1439,15 +965,13 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     IconButton(
-                                      icon: const Icon(Icons.edit,
-                                          size: 18, color: Colors.blue),
+                                      icon: const Icon(Icons.edit, size: 18, color: Colors.blue),
                                       onPressed: () => _editProduct(product),
                                       tooltip: 'Edit',
                                       splashRadius: 20,
                                     ),
                                     IconButton(
-                                      icon: const Icon(Icons.delete,
-                                          size: 18, color: Colors.red),
+                                      icon: const Icon(Icons.delete, size: 18, color: Colors.red),
                                       onPressed: () => _deleteProduct(product),
                                       tooltip: 'Delete',
                                       splashRadius: 20,
@@ -1458,6 +982,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage> {
                             ],
                           );
                         }).toList(),
+                      ),
                       ),
                     ),
             ),

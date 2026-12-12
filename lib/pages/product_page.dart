@@ -5,6 +5,7 @@ import 'package:pos_flutter_app/pages/company_page.dart';
 import 'package:pos_flutter_app/pages/product_catalog_page.dart';
 import 'package:pos_flutter_app/pages/store_management_page.dart';
 import 'package:pos_flutter_app/pages/subcategory_page.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 enum ProductSubmenu {
   catalog,
@@ -24,14 +25,14 @@ class ProductMenuCard extends StatelessWidget {
   final VoidCallback onTap;
 
   const ProductMenuCard({
-    Key? key,
+    super.key,
     required this.title,
     required this.subtitle,
     required this.icon,
     required this.iconBgColor,
     required this.iconColor,
     required this.onTap,
-  }) : super(key: key);
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -128,7 +129,7 @@ class ProductMenuCard extends StatelessWidget {
 }
 
 class ProductPage extends StatefulWidget {
-  const ProductPage({Key? key}) : super(key: key);
+  const ProductPage({super.key});
 
   @override
   State<ProductPage> createState() => _ProductPageState();
@@ -281,14 +282,14 @@ class _ProductPageState extends State<ProductPage> {
         ),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
               'Products',
               style: TextStyle(
-                fontSize: 30,
+                fontSize: Responsive.value(context, mobile: 24.0, desktop: 30.0),
                 fontWeight: FontWeight.bold,
                 color: Colors.grey.shade900,
               ),
@@ -304,37 +305,74 @@ class _ProductPageState extends State<ProductPage> {
             ),
             const SizedBox(height: 18),
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 320,
-                    child: Scrollbar(
-                      controller: _submenuScrollController,
-                      thumbVisibility: true,
-                      child: SingleChildScrollView(
-                        controller: _submenuScrollController,
-                        child: Column(
-                          children: [
-                            _buildSubmenuTile(ProductSubmenu.catalog),
-                            _buildSubmenuTile(ProductSubmenu.category),
-                            _buildSubmenuTile(ProductSubmenu.subcategory),
-                            _buildSubmenuTile(ProductSubmenu.brand),
-                            _buildSubmenuTile(ProductSubmenu.company),
-                            _buildSubmenuTile(ProductSubmenu.store),
-                          ],
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final content = ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: _buildContent(),
+                  );
+                  if (constraints.maxWidth < 800) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final submenu in ProductSubmenu.values)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    avatar: Icon(
+                                      _submenuIcon(submenu),
+                                      size: 18,
+                                      color: _submenuColor(submenu),
+                                    ),
+                                    label: Text(_submenuTitle(submenu)),
+                                    selected: _selectedSubmenu == submenu,
+                                    onSelected: (_) {
+                                      setState(() {
+                                        _selectedSubmenu = submenu;
+                                      });
+                                    },
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Expanded(child: content),
+                      ],
+                    );
+                  }
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: 320,
+                        child: Scrollbar(
+                          controller: _submenuScrollController,
+                          thumbVisibility: true,
+                          child: SingleChildScrollView(
+                            controller: _submenuScrollController,
+                            child: Column(
+                              children: [
+                                _buildSubmenuTile(ProductSubmenu.catalog),
+                                _buildSubmenuTile(ProductSubmenu.category),
+                                _buildSubmenuTile(ProductSubmenu.subcategory),
+                                _buildSubmenuTile(ProductSubmenu.brand),
+                                _buildSubmenuTile(ProductSubmenu.company),
+                                _buildSubmenuTile(ProductSubmenu.store),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(16),
-                      child: _buildContent(),
-                    ),
-                  ),
-                ],
+                      const SizedBox(width: 12),
+                      Expanded(child: content),
+                    ],
+                  );
+                },
               ),
             ),
           ],

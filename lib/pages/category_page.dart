@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Category {
   final String id;
@@ -25,21 +25,15 @@ class Category {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'description': description,
-      };
-
-  factory Category.fromJson(Map<String, dynamic> json) => Category(
-        id: json['id'] as String,
-        name: json['name'] as String,
-        description: json['description'] as String,
+  factory Category.fromApi(Map<String, dynamic> json) => Category(
+        id: json['CategoryID'].toString(),
+        name: (json['CategoryName'] ?? '') as String,
+        description: (json['Description'] ?? '') as String,
       );
 }
 
 class CategoryPage extends StatefulWidget {
-  const CategoryPage({Key? key}) : super(key: key);
+  const CategoryPage({super.key});
 
   @override
   State<CategoryPage> createState() => _CategoryPageState();
@@ -55,10 +49,7 @@ class _CategoryPageState extends State<CategoryPage> {
   final ScrollController _verticalScrollController = ScrollController();
   final ScrollController _horizontalScrollController = ScrollController();
   Category? _editingCategory;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _categoriesStorageKey = 'categories';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -67,40 +58,22 @@ class _CategoryPageState extends State<CategoryPage> {
   }
 
   Future<void> _loadCategories() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_categoriesStorageKey);
-    final loadedCategories = await _persistenceService.loadList<Category>(
-      scopedKey,
-      (json) => Category.fromJson(json),
-    );
-
-    final isLegacySeedData = loadedCategories.length == 3 &&
-        loadedCategories.any((c) => c.id == '1' && c.name == 'Electronics') &&
-        loadedCategories.any((c) => c.id == '2' && c.name == 'Clothing') &&
-        loadedCategories
-            .any((c) => c.id == '3' && c.name == 'Food & Beverages');
-
-    if (isLegacySeedData) {
-      await _persistenceService.clearKey(scopedKey);
+    try {
+      final data = await _apiClient.get('/categories');
+      final loadedCategories = (data as List)
+          .map((json) =>
+              Category.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        categories = loadedCategories;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load categories: ${e.message}')),
+      );
     }
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      categories = isLegacySeedData ? [] : loadedCategories;
-    });
-  }
-
-  Future<void> _saveCategories() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_categoriesStorageKey);
-    await _persistenceService.saveList<Category>(
-      scopedKey,
-      categories,
-      (category) => category.toJson(),
-    );
   }
 
   @override
@@ -140,7 +113,7 @@ class _CategoryPageState extends State<CategoryPage> {
       builder: (context) => AlertDialog(
         title: const Text('Import Categories'),
         content: SizedBox(
-          width: 520,
+          width: Responsive.dialogWidth(context, 520),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -187,6 +160,7 @@ class _CategoryPageState extends State<CategoryPage> {
               final existingNames = categories
                   .map((category) => category.name.trim().toLowerCase())
                   .toSet();
+              final toImport = <Map<String, String>>[];
 
               for (final line in lines) {
                 final parts = line.split('|');
@@ -203,19 +177,11 @@ class _CategoryPageState extends State<CategoryPage> {
                   continue;
                 }
 
-                categories.add(
-                  Category(
-                    id: DateTime.now().microsecondsSinceEpoch.toString() +
-                        importedCount.toString(),
-                    name: name,
-                    description: description,
-                  ),
-                );
+                toImport.add({'name': name, 'description': description});
                 existingNames.add(normalizedName);
-                importedCount++;
               }
 
-              if (importedCount == 0) {
+              if (toImport.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
                       content: Text('No new categories were imported')),
@@ -223,9 +189,20 @@ class _CategoryPageState extends State<CategoryPage> {
                 return;
               }
 
-              setState(() {});
-              await _saveCategories();
-              if (!mounted) {
+              for (final entry in toImport) {
+                try {
+                  await _apiClient.post('/categories', body: {
+                    'CategoryName': entry['name'],
+                    'Description': entry['description'],
+                  });
+                  importedCount++;
+                } on ApiException catch (_) {
+                  // Skip categories that failed to import; continue with the rest.
+                }
+              }
+
+              await _loadCategories();
+              if (!context.mounted) {
                 return;
               }
               Navigator.pop(context);
@@ -285,7 +262,7 @@ class _CategoryPageState extends State<CategoryPage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               if (_nameController.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Please enter a category name')),
@@ -293,38 +270,49 @@ class _CategoryPageState extends State<CategoryPage> {
                 return;
               }
 
-              if (isEdit && _editingCategory != null) {
-                final index = categories.indexWhere(
-                  (cat) => cat.id == _editingCategory!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    categories[index] = _editingCategory!.copyWith(
-                      name: _nameController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
+              final name = _nameController.text.trim();
+              final description = _descriptionController.text.trim();
+
+              try {
+                if (isEdit && _editingCategory != null) {
+                  await _apiClient.put(
+                    '/categories/${_editingCategory!.id}',
+                    body: {'CategoryName': name, 'Description': description},
+                  );
+                  await _loadCategories();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                        content: Text('Category updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post('/categories', body: {
+                    'CategoryName': name,
+                    'Description': description
                   });
-                  _saveCategories();
+                  await _loadCategories();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Category added successfully')),
+                  );
+                }
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                      content: Text('Category updated successfully')),
+                  SnackBar(content: Text('Failed to save category: ${e.message}')),
                 );
-              } else {
-                final newCategory = Category(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
-                setState(() {
-                  categories.add(newCategory);
-                });
-                _saveCategories();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Category added successfully')),
-                );
+                return;
               }
 
+              if (!context.mounted) {
+                return;
+              }
               Navigator.pop(context);
             },
             child: Text(isEdit ? 'Update' : 'Add'),
@@ -348,11 +336,24 @@ class _CategoryPageState extends State<CategoryPage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () {
-              setState(() {
-                categories.removeWhere((cat) => cat.id == category.id);
-              });
-              _saveCategories();
+            onPressed: () async {
+              try {
+                await _apiClient.delete('/categories/${category.id}');
+                await _loadCategories();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                      content:
+                          Text('Failed to delete category: ${e.message}')),
+                );
+                return;
+              }
+              if (!context.mounted) {
+                return;
+              }
               Navigator.pop(context);
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(content: Text('Category deleted successfully')),
@@ -375,12 +376,15 @@ class _CategoryPageState extends State<CategoryPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Category Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 10,
               children: [
                 const Text(
                   'Categories',

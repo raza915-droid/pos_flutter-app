@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:typed_data';
+import '../main.dart'; 
 
 import 'package:excel/excel.dart' hide Border, BorderStyle;
 import 'package:file_picker/file_picker.dart';
@@ -6,16 +8,21 @@ import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:pos_flutter_app/models/menu_section.dart';
+import 'package:pos_flutter_app/pages/account_management_page.dart' show Account;
+import 'package:pos_flutter_app/pages/product_catalog_page.dart' show Product;
 import 'package:pos_flutter_app/pages/purchase_page.dart';
 import 'package:pos_flutter_app/pages/purchase_form_page.dart';
 import 'package:pos_flutter_app/pages/sale_page.dart';
 import 'package:pos_flutter_app/pages/sale_return_page.dart';
 import 'package:pos_flutter_app/pages/vouchers_page.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
 import 'package:pos_flutter_app/services/auth_service.dart';
 import 'package:pos_flutter_app/services/business_context_service.dart';
 import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 import 'package:pos_flutter_app/widgets/menu_header.dart';
 import 'package:printing/printing.dart';
+import 'login_page.dart'; 
 
 enum ReportSubmenu {
   dayBook,
@@ -30,6 +37,8 @@ enum ReportSubmenu {
   purchaseLedger,
   purchaseOfProduct,
   profitReport,
+  profitAndLoss,
+  balanceSheet,
 }
 
 class _ReportEntry {
@@ -116,8 +125,20 @@ const List<_ReportEntry> _reports = [
   _ReportEntry(
     submenu: ReportSubmenu.profitReport,
     icon: Icons.pie_chart,
-    title: 'Profit Report',
-    subtitle: 'Profit and loss analysis',
+    title: 'Profit Report By Product',
+    subtitle: 'Profit and loss analysis By Product',
+  ),
+  _ReportEntry(
+    submenu: ReportSubmenu.profitAndLoss,
+    icon: Icons.assessment_outlined,
+    title: 'Profit & Loss',
+    subtitle: 'Revenue, expenses, and net profit',
+  ),
+  _ReportEntry(
+    submenu: ReportSubmenu.balanceSheet,
+    icon: Icons.account_balance_outlined,
+    title: 'Balance Sheet',
+    subtitle: 'Assets, liabilities, and equity',
   ),
 ];
 
@@ -126,10 +147,10 @@ class ReportsPage extends StatefulWidget {
   final ValueChanged<ReportSubmenu>? onSubmenuChanged;
 
   const ReportsPage({
-    Key? key,
+    super.key,
     this.initialSubmenu = ReportSubmenu.dayBook,
     this.onSubmenuChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<ReportsPage> createState() => _ReportsPageState();
@@ -250,19 +271,29 @@ class _ProductSaleRow {
   });
 }
 
-class _ProductPurchaseRow {
+class _ProductPurchaseDetailRow {
+  final DateTime date;
+  final String invoiceNo;
   final String productName;
   final String company;
-  final double pricePerUnit;
-  final int totalQty;
-  final double totalAmount;
+  final String storeName;
+  final String accountName;
+  final double qty;
+  final double rate;
+  final double amount;
+  final bool isReturn;
 
-  const _ProductPurchaseRow({
+  const _ProductPurchaseDetailRow({
+    required this.date,
+    required this.invoiceNo,
     required this.productName,
     required this.company,
-    required this.pricePerUnit,
-    required this.totalQty,
-    required this.totalAmount,
+    required this.storeName,
+    required this.accountName,
+    required this.qty,
+    required this.rate,
+    required this.amount,
+    this.isReturn = false,
   });
 }
 
@@ -340,36 +371,16 @@ class _ProductStatementReport {
 class _SaleLedgerLineItem {
   final String invoiceNo;
   final DateTime date;
-  final String productName;
-  final int qty;
-  final double bonus;
-  final double amount;
-  final double discount;
-  final double netAmount;
-
-  const _SaleLedgerLineItem({
-    required this.invoiceNo,
-    required this.date,
-    required this.productName,
-    required this.qty,
-    required this.bonus,
-    required this.amount,
-    required this.discount,
-    required this.netAmount,
-  });
-}
-
-class _PurchaseLedgerLineItem {
-  final String invoiceNo;
-  final DateTime date;
+  final String storeName;
   final String productName;
   final int qty;
   final double rate;
   final double amount;
 
-  const _PurchaseLedgerLineItem({
+  const _SaleLedgerLineItem({
     required this.invoiceNo,
     required this.date,
+    required this.storeName,
     required this.productName,
     required this.qty,
     required this.rate,
@@ -404,13 +415,233 @@ class _ProfitReportRow {
     required this.profit,
   });
 
-  double get netAmount => (amount - discount).clamp(0, double.infinity);
+  double get netAmount => amount - discount; 
 }
 
+
 class _ReportsPageState extends State<ReportsPage> {
+  DateTime _cashBookDate = DateTime.now();
+  double _dbOpeningBalance = 0.0;
+
+  DateTime _plFromDate = DateTime.now();
+  DateTime _plToDate = DateTime.now();
+  Map<String, dynamic> _plData = {};
+  bool _isLoadingPl = false;
+  bool _hasLoadedPl = false;
+
+  DateTime _bsDate = DateTime.now();
+  Map<String, dynamic> _bsData = {};
+  bool _isLoadingBs = false;
+  bool _hasLoadedBs = false;
+
   final DataPersistenceService _persistenceService = DataPersistenceService();
   final BusinessContextService _businessContextService =
       BusinessContextService();
+  final ApiClient _apiClient = ApiClient();
+
+  String _normalizeApiDate(dynamic raw) {
+    final s = (raw ?? '').toString();
+    if (s.isEmpty) return '';
+    return s.contains(' ') ? s.replaceFirst(' ', 'T') : s;
+  }
+
+  Future<void> _loadProfitAndLossData() async {
+    if (_isLoadingPl) return;
+    if (mounted) setState(() => _isLoadingPl = true);
+    try {
+      final query = {
+        'fromDate': _formatDate(_plFromDate),
+        'toDate': _formatDate(_plToDate),
+      };
+      final data = await _apiClient.get('/reports/profit-loss', query: query) as Map<String, dynamic>;
+      debugPrint("P&L API RESPONSE: $data");
+      if (mounted) setState(() => _plData = data);
+    } catch (e) {
+      debugPrint('[P&L] Failed: $e');
+      if (mounted) setState(() => _plData = {});
+    } finally {
+      if (mounted) setState(() => _isLoadingPl = false);
+    }
+  }
+
+  Future<void> _loadBalanceSheetData() async {
+    if (_isLoadingBs) return;
+    if (mounted) setState(() => _isLoadingBs = true);
+    try {
+      final query = {
+        'date': _formatDate(_bsDate),
+      };
+      final data = await _apiClient.get('/reports/balance-sheet', query: query) as Map<String, dynamic>;
+      debugPrint("BS API RESPONSE: $data");
+      if (mounted) setState(() => _bsData = data);
+    } catch (e) {
+      debugPrint('[BalanceSheet] Failed: $e');
+      if (mounted) setState(() => _bsData = {});
+    } finally {
+      if (mounted) setState(() => _isLoadingBs = false);
+    }
+  }
+
+  List<Map<String, dynamic>> _normalizeItems(dynamic rawItems,
+      {bool isPurchase = false}) {
+    dynamic items = rawItems;
+    if (items is String) {
+      try {
+        items = jsonDecode(items);
+      } catch (_) {}
+    }
+    final result = <Map<String, dynamic>>[];
+    if (items is! List) return result;
+    for (final it in items) {
+      if (it is! Map) continue;
+      result.add({
+        'productName': (it['ProductName'] ?? it['productName'] ?? it['Product'] ?? it['product'] ?? it['Item'] ?? it['Name'] ?? '').toString(),
+        'storeName': (it['StoreName'] ?? it['storeName'] ?? it['Store'] ?? '').toString(),
+        'qty': it['Qty'] ?? it['qty'] ?? it['qtyPacks'] ?? it['Quantity'] ?? 0,
+        'qtyPacks': it['Qty'] ?? it['qtyPacks'] ?? 0,
+        'rate': it['PPrice'] ?? it['rate'] ?? it['SPrice'] ?? it['Rate'] ?? 0,
+        'amount': it['Amount'] ?? it['amount'] ?? it['TotalAmount'] ?? 0,
+        'discountAmount': it['DiscountAmount'] ?? it['discountAmount'] ?? it['Discount'] ?? 0,
+        'bonus': it['Bonus'] ?? it['bonus'] ?? 0,
+      });
+    }
+    return result;
+  }
+ 
+  Map<String, dynamic> _normalizePurchaseRow(Map raw) {
+    final invoiceNo = (raw['InvoiceNo'] ?? raw['invoiceNo'] ?? '').toString();
+    final isReturn = invoiceNo.startsWith('PR-');
+    final isPostedRaw = raw['IsPosted'] ?? raw['isPosted'];
+    final isPosted = isPostedRaw == 1 || isPostedRaw == true;
+
+    return <String, dynamic>{
+      'id': (raw['InvoiceID'] ?? raw['id'] ?? '').toString(),
+      'invoiceNo': invoiceNo,
+      'accountName': (raw['AcctName'] ?? raw['accountName'] ?? '').toString(),
+      'address': (raw['Address'] ?? raw['address'] ?? '').toString(),
+      'city': (raw['City'] ?? raw['city'] ?? '').toString(),
+      'date': _normalizeApiDate(raw['InvoiceDate'] ?? raw['date']),
+      'totalAmount': raw['Amount'] ?? raw['totalAmount'] ?? 0,
+      'discount': raw['Discount'] ?? raw['discount'] ?? 0,
+      'netAmount': raw['NetAmount'] ?? raw['netAmount'] ?? 0,
+      'cashPaid': raw['Paid'] ?? raw['cashPaid'] ?? 0,
+      'isPosted': isPosted,
+      'isReturn': isReturn,
+      'storeName': (raw['StoreName'] ?? raw['storeName'] ?? '').toString(),
+      'items': _normalizeItems(raw['items'] ?? raw['Items'], isPurchase: true),
+      'AcctID': raw['AcctID'] ?? raw['acctId'], // 👈 Added for Posting
+    };
+  }
+
+  Map<String, dynamic> _normalizeSaleRow(Map raw, {bool isReturn = false}) {
+    final isPostedRaw = raw['IsPosted'] ?? raw['isPosted'];
+    final isPosted = isPostedRaw == 1 || isPostedRaw == true;
+
+    return <String, dynamic>{
+      'id': (raw['InvoiceID'] ?? raw['InvoiceNo'] ?? raw['id'] ?? '').toString(),
+      'voucherNo': (raw['InvoiceNo'] ?? raw['voucherNo'] ?? raw['VoucherNo'] ?? '').toString(),
+      'customerName':
+          (raw['AcctName'] ?? raw['customerName'] ?? raw['AccountName'] ?? '').toString(),
+      'address': (raw['Address'] ?? raw['address'] ?? '').toString(),
+      'city': (raw['City'] ?? raw['city'] ?? '').toString(),
+      'date': _normalizeApiDate(raw['InvoiceDate'] ?? raw['Date'] ?? raw['date'] ?? raw['VoucherDate']),
+      'totalAmount': raw['Amount'] ?? raw['totalAmount'] ?? raw['TotalAmount'] ?? 0,
+      'discount': raw['Discount'] ?? raw['discount'] ?? raw['DiscountAmount'] ?? 0,
+      'netAmount': raw['NetAmount'] ?? raw['netAmount'] ?? 0,
+      'cashReceived': raw['Paid'] ?? raw['cashReceived'] ?? raw['PaidAmount'] ?? 0,
+      'isPosted': isPosted,
+      'isReturn': isReturn,
+      'items': _normalizeItems(raw['items'] ?? raw['Items']),
+    };
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchPurchaseVouchersRaw() async {
+    try {
+      final data = await _apiClient.get('/purchases');
+      if (data is! List) return [];
+      return data
+          .map<Map<String, dynamic>>((json) => _normalizePurchaseRow(json as Map))
+          .toList();
+    } catch (e) {
+      debugPrint('[PurchaseFetch] ✗ Failed: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchSaleVouchersRaw() async {
+    try {
+      final data = await _apiClient.get('/invoices', query: {'dtcr': 'CR'});
+      return (data as List)
+          .map((json) => _normalizeSaleRow(json as Map))
+          .toList();
+    } catch (e) {
+      debugPrint('[SaleFetch] Failed: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchSaleReturnVouchersRaw() async {
+    try {
+      final data = await _apiClient.get('/invoices', query: {'dtcr': 'DT'});
+      return (data as List)
+          .map((json) => _normalizeSaleRow(json as Map, isReturn: true))
+          .toList();
+    } catch (e) {
+      debugPrint('[SaleReturnFetch] Failed: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchProductsRaw() async {
+    try {
+      final data = await _apiClient.get('/products');
+      return (data as List).map((json) {
+        final product =
+            Product.fromApi(Map<String, dynamic>.from(json as Map));
+        return <String, dynamic>{
+          'productName': product.productName,
+          'company': product.company,
+          'packing': product.packing,
+          'purchasePrice': product.purchasePrice,
+          'salePrice': product.salePrice,
+        };
+      }).toList();
+    } catch (e) {
+      debugPrint('[ProductsFetch] Failed: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchAccountsRaw() async {
+    try {
+      final data = await _apiClient.get('/accounts');
+      return (data as List).map((json) {
+        final account =
+            Account.fromApi(Map<String, dynamic>.from(json as Map));
+        return <String, dynamic>{'accountName': account.accountName};
+      }).toList();
+    } catch (e) {
+      debugPrint('[AccountsFetch] Failed: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchStoresRaw() async {
+    try {
+      final data = await _apiClient.get('/stores');
+      return (data as List)
+          .map((json) => Map<String, dynamic>.from(json as Map))
+          .map((json) => <String, dynamic>{
+                'id': (json['StoreID'] ?? '').toString(),
+                'name': (json['Name'] ?? '').toString(),
+                'location': (json['Location'] ?? '').toString(),
+              })
+          .toList();
+    } catch (e) {
+      debugPrint('[StoresFetch] Failed: $e');
+      return [];
+    }
+  }
 
   late ReportSubmenu _selectedSubmenu;
   DateTime _dayBookFromDate = DateTime.now();
@@ -421,8 +652,6 @@ class _ReportsPageState extends State<ReportsPage> {
   String _selectedDayBookEntry = 'sale';
   List<_DayBookRow> _dayBookRows = [];
   List<String> _dayBookAccountOptions = const ['Select Item...'];
-  // Serializes posting operations so overlapping taps (or Post All) can't
-  // read a stale list and clobber another entry's just-saved isPosted flag.
   Future<void> _postingChain = Future.value();
   List<_StockSummaryRow> _storeStockRows = [];
   Map<String, _ProductInfo> _productInfoMap = {};
@@ -442,6 +671,7 @@ class _ReportsPageState extends State<ReportsPage> {
   String _selectedPurchaseOfProductAccount = 'All Accounts';
   List<Map<String, dynamic>> _purchaseVouchersRaw = [];
   List<String> _purchaseOfProductAccountNames = [];
+  List<_ProductPurchaseDetailRow> _productPurchaseDetails = [];
   DateTime _saleLedgerFromDate = DateTime.now();
   DateTime _saleLedgerToDate = DateTime.now();
   String _selectedSaleLedgerCompany = 'All Companies';
@@ -451,6 +681,7 @@ class _ReportsPageState extends State<ReportsPage> {
   DateTime _purchaseLedgerToDate = DateTime.now();
   String _selectedPurchaseLedgerCompany = 'All Companies';
   String? _selectedPurchaseLedgerAccount;
+  List<_ProductPurchaseDetailRow> _purchaseLedgerRows = [];
   DateTime _profitReportFromDate = DateTime.now();
   DateTime _profitReportToDate = DateTime.now();
   String _selectedProfitReportCompany = 'All Companies';
@@ -459,6 +690,9 @@ class _ReportsPageState extends State<ReportsPage> {
   String _selectedProductStatementStore = 'All Stores';
   String? _selectedStatementProduct;
   String _productStatementQuery = '';
+  int _productStatementOpeningBalance = 0;
+  List<_ProductStatementEntry> _productStatementEntries = [];
+  Map<String, String> _storeNameToId = {};
 
   @override
   void initState() {
@@ -466,7 +700,9 @@ class _ReportsPageState extends State<ReportsPage> {
     _selectedSubmenu = widget.initialSubmenu;
     _loadDayBookData();
     _loadCashBookData();
-    _loadStockReportData();
+    _loadStockReportData().then((_) {
+      if (mounted) _loadProductStatementData();
+    });
     _loadSaleOfProductData();
     _loadPurchaseOfProductData();
     _loadSaleLedgerData();
@@ -482,215 +718,98 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _loadStockReportData() async {
-    await _persistenceService.init();
+    List<Map<String, dynamic>> storeStock = [];
+    try {
+      final data = await _apiClient.get('/reports/stock');
+      storeStock = (data as List)
+          .map((json) => Map<String, dynamic>.from(json as Map))
+          .toList();
+    } catch (e) {
+      debugPrint('[StockReport] Failed to load /reports/stock: $e');
+    }
 
-    final productsKey = await _businessContextService.scopedKey('products');
-    final storesKey = await _businessContextService.scopedKey('stores');
-    final saleKey = await _businessContextService.scopedKey('sale_vouchers');
-    final purchaseKey =
-        await _businessContextService.scopedKey('purchase_vouchers');
-    final saleReturnKey =
-        await _businessContextService.scopedKey('sale_return_vouchers');
+    List<Map<String, dynamic>> stockDetail = [];
+    try {
+      final data = await _apiClient.get('/reports/stock-detail');
+      stockDetail = (data as List)
+          .map((json) => Map<String, dynamic>.from(json as Map))
+          .toList();
+    } catch (e) {
+      debugPrint('[StockReport] Failed to load /reports/stock-detail: $e');
+    }
 
-    final products = await _persistenceService.loadList<Map<String, dynamic>>(
-      productsKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final stores = await _persistenceService.loadList<Map<String, dynamic>>(
-      storesKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final sales = await _persistenceService.loadList<Map<String, dynamic>>(
-      saleKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final purchases = await _persistenceService.loadList<Map<String, dynamic>>(
-      purchaseKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final saleReturns =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      saleReturnKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
+    final products = await _fetchProductsRaw();
 
-    final productCompanyMap = <String, String>{};
     final productInfoMap = <String, _ProductInfo>{};
     for (final product in products) {
       final productName = (product['productName'] ?? '').toString().trim();
-      final companyName = (product['company'] ?? '').toString().trim();
-      if (productName.isNotEmpty && companyName.isNotEmpty) {
-        productCompanyMap[productName] = companyName;
-      }
-      if (productName.isNotEmpty) {
-        final purchasePrice = (product['purchasePrice'] is num)
-            ? (product['purchasePrice'] as num).toDouble()
-            : double.tryParse((product['purchasePrice'] ?? '0').toString()) ??
-                0;
-        final salePrice = (product['salePrice'] is num)
-            ? (product['salePrice'] as num).toDouble()
-            : double.tryParse((product['salePrice'] ?? '0').toString()) ?? 0;
-        productInfoMap[productName] = _ProductInfo(
-          company: companyName.isEmpty ? 'Unassigned' : companyName,
-          packing: (product['packing'] ?? '').toString(),
-          purchasePrice: purchasePrice,
-          salePrice: salePrice,
-        );
-      }
-    }
+      if (productName.isEmpty) continue;
 
-    final storeTotals = <String, int>{};
-    final companyTotals = <String, int>{};
-    final storeProductNames = <String, Set<String>>{};
-    final companyProductNames = <String, Set<String>>{};
-    final storeProductQty = <String, Map<String, int>>{};
+      final purchasePrice = (product['purchasePrice'] is num)
+          ? (product['purchasePrice'] as num).toDouble()
+          : double.tryParse((product['purchasePrice'] ?? '0').toString()) ?? 0;
+      final salePrice = (product['salePrice'] is num)
+          ? (product['salePrice'] as num).toDouble()
+          : double.tryParse((product['salePrice'] ?? '0').toString()) ?? 0;
 
-    void addStockEntry({
-      required String? storeName,
-      required String productName,
-      required int quantity,
-    }) {
-      final normalizedProductName = productName.trim();
-      if (normalizedProductName.isEmpty || quantity == 0) {
-        return;
-      }
-
-      final normalizedStore = (storeName ?? '').trim();
-      if (normalizedStore.isNotEmpty) {
-        storeTotals[normalizedStore] =
-            (storeTotals[normalizedStore] ?? 0) + quantity;
-        storeProductNames.putIfAbsent(normalizedStore, () => <String>{});
-        storeProductNames[normalizedStore]!.add(normalizedProductName);
-        storeProductQty.putIfAbsent(normalizedStore, () => <String, int>{});
-        storeProductQty[normalizedStore]![normalizedProductName] =
-            (storeProductQty[normalizedStore]![normalizedProductName] ?? 0) +
-                quantity;
-      }
-
-      final companyName =
-          productCompanyMap[normalizedProductName] ?? 'Unassigned';
-      companyTotals[companyName] = (companyTotals[companyName] ?? 0) + quantity;
-      companyProductNames.putIfAbsent(companyName, () => <String>{});
-      companyProductNames[companyName]!.add(normalizedProductName);
-    }
-
-    for (final voucher in sales) {
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString();
-        final storeName = (item['storeName'] ?? '').toString();
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        addStockEntry(
-          storeName: storeName,
-          productName: productName,
-          quantity: -qty,
-        );
-      }
-    }
-
-    for (final voucher in purchases) {
-      final invoiceNo = (voucher['invoiceNo'] ?? '').toString();
-      if (invoiceNo.startsWith('POR-')) {
-        continue;
-      }
-      final isReturn = voucher['isReturn'] == true || invoiceNo.startsWith('PR-');
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString();
-        final storeName = (item['storeName'] ?? '').toString();
-        final qty = (item['qtyPacks'] is num)
-            ? (item['qtyPacks'] as num).toInt()
-            : int.tryParse((item['qtyPacks'] ?? '0').toString()) ?? 0;
-        addStockEntry(
-          storeName: storeName,
-          productName: productName,
-          quantity: isReturn ? -qty : qty,
-        );
-      }
-    }
-
-    // Returned stock only goes back on the shelf once the return is posted
-    // from the Day Book (mirrors _postSaleReturnEntry's deferred behavior).
-    for (final voucher in saleReturns) {
-      final isPosted = voucher.containsKey('isPosted')
-          ? voucher['isPosted'] == true
-          : true;
-      if (!isPosted) {
-        continue;
-      }
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString();
-        final storeName = (item['storeName'] ?? '').toString();
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        addStockEntry(
-          storeName: storeName,
-          productName: productName,
-          quantity: qty,
-        );
-      }
-    }
-
-    final storeNames = {
-      ...stores
-          .map((store) => (store['name'] ?? '').toString().trim())
-          .where((name) => name.isNotEmpty),
-      ...storeTotals.keys,
-    };
-
-    final companyNames = {
-      ...products
-          .map((product) => (product['company'] ?? '').toString().trim())
-          .where((name) => name.isNotEmpty),
-      ...companyTotals.keys,
-    };
-
-    final storeRows = storeNames.map((name) {
-      final totalUnits = storeTotals[name] ?? 0;
-      return _StockSummaryRow(
-        name: name,
-        totalUnits: totalUnits,
-        productCount: storeProductNames[name]?.length ?? 0,
-        status: totalUnits <= 0 ? 'Out of Stock' : 'Available',
+      productInfoMap[productName] = _ProductInfo(
+        company: (product['company'] ?? '').toString().trim().isEmpty
+            ? 'Unassigned'
+            : (product['company'] ?? '').toString(),
+        packing: (product['packing'] ?? '').toString(),
+        purchasePrice: purchasePrice,
+        salePrice: salePrice,
       );
-    }).toList()
+    }
+
+    final storeProductQty = <String, Map<String, int>>{};
+    for (final row in stockDetail) {
+      // 👈 Check for BOTH camelCase and PascalCase
+      final storeName = (row['storeName'] ?? row['StoreName'] ?? row['name'] ?? '').toString().trim();
+      final productName = (row['productName'] ?? row['ProductName'] ?? row['name'] ?? '').toString().trim();
+      
+      final rawQty = row['qty'] ?? row['Qty'] ?? row['Stock'] ?? 0;
+      final qty = (rawQty is num) ? rawQty.toInt() : int.tryParse(rawQty.toString()) ?? 0;
+
+      if (storeName.isEmpty || productName.isEmpty) continue;
+
+      storeProductQty.putIfAbsent(storeName, () => <String, int>{});
+      storeProductQty[storeName]![productName] =
+          (storeProductQty[storeName]![productName] ?? 0) + qty;
+    }
+
+    final storeRows = storeStock
+        .map((row) => _StockSummaryRow(
+              // 👈 Check for BOTH camelCase and PascalCase
+              name: (row['storeName'] ?? row['StoreName'] ?? row['name'] ?? row['Name'] ?? '').toString(),
+              totalUnits: ((row['totalUnits'] ?? row['TotalUnits'] ?? row['totalunits'] ?? 0) is num)
+                  ? ((row['totalUnits'] ?? row['TotalUnits'] ?? row['totalunits'] ?? 0) as num).toInt()
+                  : int.tryParse((row['totalUnits'] ?? row['TotalUnits'] ?? row['totalunits'] ?? '0').toString()) ?? 0,
+              productCount: ((row['products'] ?? row['Products'] ?? 0) is num)
+                  ? ((row['products'] ?? row['Products'] ?? 0) as num).toInt()
+                  : int.tryParse((row['products'] ?? row['Products'] ?? '0').toString()) ?? 0,
+              status: (row['status'] ?? row['Status'] ?? 'Out of Stock').toString(),
+            ))
+        .toList()
       ..sort((a, b) => b.totalUnits.compareTo(a.totalUnits));
 
-    final sortedStoreNames = storeNames.toList()..sort();
-    final sortedCompanyNames = companyNames.toList()..sort();
+    final storeNames = storeProductQty.keys.toList()..sort();
+    final companyNames = productInfoMap.values
+        .map((info) => info.company)
+        .where((n) => n.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
 
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
 
     setState(() {
       _storeStockRows = storeRows;
       _productInfoMap = productInfoMap;
       _storeProductQty = storeProductQty;
-      _stockStoreNames = sortedStoreNames;
-      _stockCompanyNames = sortedCompanyNames;
+      _stockStoreNames = storeNames;
+      _stockCompanyNames = companyNames;
+
       if (!_stockStoreNames.contains(_selectedStockStore)) {
         _selectedStockStore = 'All Stores';
       }
@@ -757,19 +876,8 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _loadSaleOfProductData() async {
-    await _persistenceService.init();
-    final saleKey = await _businessContextService.scopedKey('sale_vouchers');
-    final saleReturnKey =
-        await _businessContextService.scopedKey('sale_return_vouchers');
-    final sales = await _persistenceService.loadList<Map<String, dynamic>>(
-      saleKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final saleReturns =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      saleReturnKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
+    final sales = await _fetchSaleVouchersRaw();
+    final saleReturns = await _fetchSaleReturnVouchersRaw();
 
     if (!mounted) {
       return;
@@ -782,19 +890,10 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   List<_ProductSaleRow> get _productSaleRows {
-    final fromDate = DateTime(
-      _saleOfProductFromDate.year,
-      _saleOfProductFromDate.month,
-      _saleOfProductFromDate.day,
-    );
-    final toDate = DateTime(
-      _saleOfProductToDate.year,
-      _saleOfProductToDate.month,
-      _saleOfProductToDate.day,
-      23,
-      59,
-      59,
-    );
+    final fromDate = DateTime(_saleOfProductFromDate.year,
+        _saleOfProductFromDate.month, _saleOfProductFromDate.day);
+    final toDate = DateTime(_saleOfProductToDate.year,
+        _saleOfProductToDate.month, _saleOfProductToDate.day, 23, 59, 59);
 
     final qtyTotals = <String, int>{};
     final amountTotals = <String, double>{};
@@ -803,8 +902,12 @@ class _ReportsPageState extends State<ReportsPage> {
     final returnAmountTotals = <String, double>{};
 
     for (final voucher in _saleVouchersRaw) {
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
+      final rawDate = DateTime.tryParse((voucher['date'] ?? '').toString());
+      if (rawDate == null) continue;
+
+      final date = DateTime(rawDate.year, rawDate.month, rawDate.day);
+
+      if (date.isBefore(fromDate) || date.isAfter(toDate)) {
         continue;
       }
       final items = voucher['items'];
@@ -812,13 +915,11 @@ class _ReportsPageState extends State<ReportsPage> {
         continue;
       }
       for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
+        if (item is! Map) continue;
+
         final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
+        if (productName.isEmpty) continue;
+
         if (_selectedSaleOfProductCompany != 'All Companies' &&
             _productInfoFor(productName).company !=
                 _selectedSaleOfProductCompany) {
@@ -842,18 +943,20 @@ class _ReportsPageState extends State<ReportsPage> {
     }
 
     for (final voucher in _saleReturnVouchersRaw) {
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
+      final rawDate = DateTime.tryParse((voucher['date'] ?? '').toString());
+      if (rawDate == null) continue;
+
+      final date = DateTime(rawDate.year, rawDate.month, rawDate.day);
+
+      if (date.isBefore(fromDate) || date.isAfter(toDate)) {
         continue;
       }
       final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
+      if (items is! List) continue;
+
       for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
+        if (item is! Map) continue;
+
         final productName = (item['productName'] ?? '').toString().trim();
         if (productName.isEmpty ||
             (_selectedSaleOfProductCompany != 'All Companies' &&
@@ -867,6 +970,7 @@ class _ReportsPageState extends State<ReportsPage> {
         final amount = (item['amount'] is num)
             ? (item['amount'] as num).toDouble()
             : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
+
         returnQtyTotals[productName] =
             (returnQtyTotals[productName] ?? 0) + qty;
         returnAmountTotals[productName] =
@@ -881,6 +985,7 @@ class _ReportsPageState extends State<ReportsPage> {
       final totalAmount = amountTotals[productName] ?? 0;
       final totalDiscount = discountTotals[productName] ?? 0;
       final totalReturnAmount = returnAmountTotals[productName] ?? 0;
+
       return _ProductSaleRow(
         productName: productName,
         company: _productInfoFor(productName).company,
@@ -898,14 +1003,7 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _loadPurchaseOfProductData() async {
-    await _persistenceService.init();
-    final purchaseKey =
-        await _businessContextService.scopedKey('purchase_vouchers');
-    final purchases = await _persistenceService.loadList<Map<String, dynamic>>(
-      purchaseKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-
+    final purchases = await _fetchPurchaseVouchersRaw();
     final accountNames = purchases
         .map((voucher) => (voucher['accountName'] ?? '').toString().trim())
         .where((name) => name.isNotEmpty)
@@ -913,13 +1011,86 @@ class _ReportsPageState extends State<ReportsPage> {
         .toList()
       ..sort();
 
-    if (!mounted) {
-      return;
+    final fromStr = _formatDate(_purchaseOfProductFromDate);
+    final toStr = _formatDate(_purchaseOfProductToDate);
+
+    final query = <String, String>{
+      'fromDate': fromStr,
+      'toDate': toStr,
+    };
+
+    if (_selectedPurchaseOfProductAccount != 'All Accounts') {
+      try {
+        final raw = await _apiClient.get('/accounts') as List;
+        for (final a in raw) {
+          final m = Map<String, dynamic>.from(a as Map);
+          final name = (m['AcctName'] ?? '').toString();
+          final id = (m['AcctID'] ?? '').toString();
+          if (name == _selectedPurchaseOfProductAccount && id.isNotEmpty) {
+            query['accountId'] = id;
+            break;
+          }
+        }
+      } catch (_) {}
     }
+
+    if (_selectedPurchaseOfProductCompany != 'All Companies') {
+      query['company'] = _selectedPurchaseOfProductCompany;
+    }
+
+    List<_ProductPurchaseDetailRow> details = [];
+    try {
+      final data = await _apiClient
+          .get('/reports/product-purchase', query: query) as List;
+      
+      // Debug print to see exactly what the API is sending
+      debugPrint("RAW API DATA: $data");
+
+      details = data.map((e) {
+        final m = Map<String, dynamic>.from(e as Map);
+        
+        // Defensive string extraction
+        String getStr(List<String> keys) {
+          for (final k in keys) {
+            if (m[k] != null && m[k].toString().isNotEmpty) return m[k].toString();
+          }
+          return '';
+        }
+        
+        // Defensive double extraction
+        double getDouble(List<String> keys) {
+          for (final k in keys) {
+            if (m[k] != null) {
+              final d = double.tryParse(m[k].toString());
+              if (d != null) return d;
+            }
+          }
+          return 0.0;
+        }
+
+        return _ProductPurchaseDetailRow(
+          date: DateTime.tryParse(getStr(['date', 'Date', 'InvoiceDate'])) ?? DateTime.now(),
+          invoiceNo: getStr(['invoiceNo', 'InvoiceNo', 'voucherNo', 'VoucherNo']),
+          productName: getStr(['productName', 'ProductName', 'product', 'Product', 'name', 'Name']),
+          company: getStr(['company', 'Company', 'CompanyName']),
+          storeName: getStr(['storeName', 'StoreName', 'store', 'Store']),
+          accountName: getStr(['accountName', 'AcctName', 'AccountName', 'account']),
+          qty: getDouble(['qty', 'Qty', 'Quantity', 'quantity']),
+          rate: getDouble(['rate', 'Rate', 'UnitPrice', 'unitPrice', 'PPrice']),
+          amount: getDouble(['amount', 'Amount', 'TotalAmount']),
+          isReturn: m['isReturn'] == true || m['isReturn'] == 1,
+        );
+      }).toList();
+    } catch (e) {
+      debugPrint('[ProductPurchase] Failed: $e');
+    } // 👈 THIS IS THE MISSING BRACKET/CLOSE THAT FIXES THE ERROR
+
+    if (!mounted) return;
 
     setState(() {
       _purchaseVouchersRaw = purchases;
       _purchaseOfProductAccountNames = accountNames;
+      _productPurchaseDetails = details;
       if (!_purchaseOfProductAccountNames
           .contains(_selectedPurchaseOfProductAccount)) {
         _selectedPurchaseOfProductAccount = 'All Accounts';
@@ -927,94 +1098,10 @@ class _ReportsPageState extends State<ReportsPage> {
     });
   }
 
-  List<_ProductPurchaseRow> get _productPurchaseRows {
-    final fromDate = DateTime(
-      _purchaseOfProductFromDate.year,
-      _purchaseOfProductFromDate.month,
-      _purchaseOfProductFromDate.day,
-    );
-    final toDate = DateTime(
-      _purchaseOfProductToDate.year,
-      _purchaseOfProductToDate.month,
-      _purchaseOfProductToDate.day,
-      23,
-      59,
-      59,
-    );
-
-    final qtyTotals = <String, int>{};
-    final amountTotals = <String, double>{};
-
-    for (final voucher in _purchaseVouchersRaw) {
-      final invoiceNo = (voucher['invoiceNo'] ?? '').toString();
-      if (invoiceNo.startsWith('POR-')) {
-        continue;
-      }
-      final isReturn = voucher['isReturn'] == true || invoiceNo.startsWith('PR-');
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
-        continue;
-      }
-      final accountName = (voucher['accountName'] ?? '').toString().trim();
-      if (_selectedPurchaseOfProductAccount != 'All Accounts' &&
-          accountName != _selectedPurchaseOfProductAccount) {
-        continue;
-      }
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
-        if (_selectedPurchaseOfProductCompany != 'All Companies' &&
-            _productInfoFor(productName).company !=
-                _selectedPurchaseOfProductCompany) {
-          continue;
-        }
-        final qty = (item['qtyPacks'] is num)
-            ? (item['qtyPacks'] as num).toInt()
-            : int.tryParse((item['qtyPacks'] ?? '0').toString()) ?? 0;
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-
-        final direction = isReturn ? -1 : 1;
-        qtyTotals[productName] =
-          (qtyTotals[productName] ?? 0) + (qty * direction);
-        amountTotals[productName] =
-          (amountTotals[productName] ?? 0) + (amount * direction);
-      }
-    }
-
-    final rows = qtyTotals.keys.map((productName) {
-      final totalQty = qtyTotals[productName] ?? 0;
-      final totalAmount = amountTotals[productName] ?? 0;
-      return _ProductPurchaseRow(
-        productName: productName,
-        company: _productInfoFor(productName).company,
-        pricePerUnit: totalQty > 0 ? totalAmount / totalQty : 0,
-        totalQty: totalQty,
-        totalAmount: totalAmount,
-      );
-    }).toList()
-      ..sort((a, b) => b.totalQty.compareTo(a.totalQty));
-
-    return rows;
-  }
 
   Future<void> _loadSaleLedgerData() async {
     await _persistenceService.init();
-    final accountsKey = await _businessContextService.scopedKey('accounts');
-    final accounts = await _persistenceService.loadList<Map<String, dynamic>>(
-      accountsKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
+    final accounts = await _fetchAccountsRaw();
 
     final sortedAccounts = List<Map<String, dynamic>>.from(accounts)
       ..sort((a, b) => (a['accountName'] ?? '')
@@ -1027,8 +1114,8 @@ class _ReportsPageState extends State<ReportsPage> {
 
     setState(() {
       _accountsRaw = sortedAccounts;
-      final accountNames =
-          sortedAccounts.map((a) => (a['accountName'] ?? '').toString().trim());
+      final accountNames = sortedAccounts
+          .map((a) => (a['accountName'] ?? '').toString().trim());
       if (_selectedSaleLedgerAccount == null ||
           !accountNames.contains(_selectedSaleLedgerAccount)) {
         _selectedSaleLedgerAccount =
@@ -1038,7 +1125,7 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   List<_SaleLedgerLineItem> get _saleLedgerLineItems {
-    final accountName = _selectedSaleLedgerAccount;
+    final accountName = _selectedSaleLedgerAccount?.trim().toLowerCase();
     if (accountName == null || accountName.isEmpty) {
       return const [];
     }
@@ -1058,104 +1145,86 @@ class _ReportsPageState extends State<ReportsPage> {
     );
 
     final lines = <_SaleLedgerLineItem>[];
+
+    // Process Sales
     for (final voucher in _saleVouchersRaw) {
-      final customerName = (voucher['customerName'] ?? '').toString().trim();
-      if (customerName != accountName) {
-        continue;
-      }
+      final customerName = (voucher['customerName'] ?? '').toString().trim().toLowerCase();
+      if (customerName != accountName) continue;
+
       final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
+      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate))
         continue;
-      }
+
       final invoiceNo = (voucher['voucherNo'] ?? '').toString();
       final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
+      if (items is! List) continue;
+
       for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
+        if (item is! Map) continue;
         final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
+        if (productName.isEmpty) continue;
+
         if (_selectedSaleLedgerCompany != 'All Companies' &&
-            _productInfoFor(productName).company !=
-                _selectedSaleLedgerCompany) {
+            _productInfoFor(productName).company != _selectedSaleLedgerCompany) {
           continue;
         }
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-        final discount = (item['discountAmount'] is num)
-            ? (item['discountAmount'] as num).toDouble()
-            : double.tryParse((item['discountAmount'] ?? '0').toString()) ?? 0;
+
+        final storeName = (item['storeName'] ?? '').toString();
+        final qty = _toDouble(item['qty']).toInt();
+        final rate = _toDouble(item['rate']);
+        final amount = _toDouble(item['amount']);
 
         lines.add(
           _SaleLedgerLineItem(
             invoiceNo: invoiceNo,
             date: date,
+            storeName: storeName,
             productName: productName,
             qty: qty,
-            // no bonus tracking exists in the sale item model yet
-            bonus: 0,
+            rate: rate,
             amount: amount,
-            discount: discount,
-            netAmount: (amount - discount).clamp(0, double.infinity),
           ),
         );
       }
     }
 
+    // Process Sale Returns
     for (final voucher in _saleReturnVouchersRaw) {
-      final customerName = (voucher['customerName'] ?? '').toString().trim();
-      if (customerName != accountName) {
-        continue;
-      }
+      final customerName = (voucher['customerName'] ?? '').toString().trim().toLowerCase();
+      if (customerName != accountName) continue;
+
       final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
+      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate))
         continue;
-      }
+
       final invoiceNo = (voucher['voucherNo'] ?? '').toString();
       final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
-        if (_selectedSaleLedgerCompany != 'All Companies' &&
-            _productInfoFor(productName).company !=
-                _selectedSaleLedgerCompany) {
-          continue;
-        }
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
+      if (items is! List) continue;
 
-        // Sale returns reduce what was sold, shown as negative qty/amount.
+      for (final item in items) {
+        if (item is! Map) continue;
+        final productName = (item['productName'] ?? '').toString().trim();
+        if (productName.isEmpty) continue;
+
+        if (_selectedSaleLedgerCompany != 'All Companies' &&
+            _productInfoFor(productName).company != _selectedSaleLedgerCompany) {
+          continue;
+        }
+
+        final storeName = (item['storeName'] ?? '').toString();
+        final qty = _toDouble(item['qty']).toInt();
+        final rate = _toDouble(item['rate']);
+        final amount = _toDouble(item['amount']);
+
         lines.add(
           _SaleLedgerLineItem(
             invoiceNo: invoiceNo,
             date: date,
+            storeName: storeName,
             productName: productName,
-            qty: -qty,
-            bonus: 0,
-            amount: -amount,
-            discount: 0,
-            netAmount: -amount,
+            qty: -qty, // Negative for returns
+            rate: rate,
+            amount: -amount, // Negative for returns
           ),
         );
       }
@@ -1166,112 +1235,76 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _loadPurchaseLedgerData() async {
-    await _persistenceService.init();
-    final accountsKey = await _businessContextService.scopedKey('accounts');
-    final accounts = await _persistenceService.loadList<Map<String, dynamic>>(
-      accountsKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-
+    final accounts = await _fetchAccountsRaw();
     final sortedAccounts = List<Map<String, dynamic>>.from(accounts)
       ..sort((a, b) => (a['accountName'] ?? '')
           .toString()
           .compareTo((b['accountName'] ?? '').toString()));
 
-    if (!mounted) {
-      return;
+    List<_ProductPurchaseDetailRow> rows = [];
+    final accountName = _selectedPurchaseLedgerAccount;
+    if (accountName != null && accountName.isNotEmpty) {
+      final fromStr = _formatDate(_purchaseLedgerFromDate);
+      final toStr = _formatDate(_purchaseLedgerToDate);
+
+      final query = <String, String>{
+        'fromDate': fromStr,
+        'toDate': toStr,
+      };
+
+      try {
+        final raw = await _apiClient.get('/accounts') as List;
+        for (final a in raw) {
+          final m = Map<String, dynamic>.from(a as Map);
+          final name = (m['AcctName'] ?? '').toString();
+          final id = (m['AcctID'] ?? '').toString();
+          if (name == accountName && id.isNotEmpty) {
+            query['accountId'] = id;
+            break;
+          }
+        }
+      } catch (_) {}
+
+      if (_selectedPurchaseLedgerCompany != 'All Companies') {
+        query['company'] = _selectedPurchaseLedgerCompany;
+      }
+
+      try {
+        final data = await _apiClient
+            .get('/reports/product-purchase', query: query) as List;
+        rows = data.map((e) {
+          final m = Map<String, dynamic>.from(e as Map);
+          return _ProductPurchaseDetailRow(
+            date: DateTime.tryParse(m['date']?.toString() ?? m['Date']?.toString() ?? '') ?? DateTime.now(),
+            invoiceNo: (m['invoiceNo'] ?? m['InvoiceNo'] ?? '').toString(),
+            productName: (m['productName'] ?? m['ProductName'] ?? '').toString(),
+            company: (m['company'] ?? m['Company'] ?? '').toString(),
+            storeName: (m['storeName'] ?? m['StoreName'] ?? '').toString(),
+            accountName: (m['accountName'] ?? m['AcctName'] ?? m['AccountName'] ?? '').toString(),
+            qty: (m['qty'] is num) ? (m['qty'] as num).toDouble() : double.tryParse(m['qty']?.toString() ?? '0') ?? 0,
+            rate: (m['rate'] is num) ? (m['rate'] as num).toDouble() : double.tryParse(m['rate']?.toString() ?? '0') ?? 0,
+            amount: (m['amount'] is num) ? (m['amount'] as num).toDouble() : double.tryParse(m['amount']?.toString() ?? '0') ?? 0,
+            isReturn: m['isReturn'] == true || m['isReturn'] == 1,
+          );
+        }).toList();
+      } catch (e) {
+        debugPrint('[PurchaseLedger] Failed: $e');
+      }
     }
+
+    if (!mounted) return;
 
     setState(() {
       _accountsRaw = sortedAccounts;
-      final accountNames =
-          sortedAccounts.map((a) => (a['accountName'] ?? '').toString().trim());
+      _purchaseLedgerRows = rows;
+      final accountNames = sortedAccounts
+          .map((a) => (a['accountName'] ?? '').toString().trim());
       if (_selectedPurchaseLedgerAccount == null ||
           !accountNames.contains(_selectedPurchaseLedgerAccount)) {
         _selectedPurchaseLedgerAccount =
             accountNames.isEmpty ? null : accountNames.first;
       }
     });
-  }
-
-  List<_PurchaseLedgerLineItem> get _purchaseLedgerLineItems {
-    final accountName = _selectedPurchaseLedgerAccount;
-    if (accountName == null || accountName.isEmpty) {
-      return const [];
-    }
-
-    final fromDate = DateTime(
-      _purchaseLedgerFromDate.year,
-      _purchaseLedgerFromDate.month,
-      _purchaseLedgerFromDate.day,
-    );
-    final toDate = DateTime(
-      _purchaseLedgerToDate.year,
-      _purchaseLedgerToDate.month,
-      _purchaseLedgerToDate.day,
-      23,
-      59,
-      59,
-    );
-
-    final lines = <_PurchaseLedgerLineItem>[];
-    for (final voucher in _purchaseVouchersRaw) {
-      final voucherAccountName =
-          (voucher['accountName'] ?? '').toString().trim();
-      if (voucherAccountName != accountName) {
-        continue;
-      }
-      final invoiceNo = (voucher['invoiceNo'] ?? '').toString();
-      if (invoiceNo.startsWith('POR-')) {
-        continue;
-      }
-      final isReturn = voucher['isReturn'] == true || invoiceNo.startsWith('PR-');
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
-        continue;
-      }
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
-        if (_selectedPurchaseLedgerCompany != 'All Companies' &&
-            _productInfoFor(productName).company !=
-                _selectedPurchaseLedgerCompany) {
-          continue;
-        }
-        final qty = (item['qtyPacks'] is num)
-            ? (item['qtyPacks'] as num).toInt()
-            : int.tryParse((item['qtyPacks'] ?? '0').toString()) ?? 0;
-        final rate = (item['rate'] is num)
-            ? (item['rate'] as num).toDouble()
-            : double.tryParse((item['rate'] ?? '0').toString()) ?? 0;
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-
-        lines.add(
-          _PurchaseLedgerLineItem(
-            invoiceNo: invoiceNo,
-            date: date,
-            productName: productName,
-            qty: isReturn ? -qty : qty,
-            rate: rate,
-            amount: isReturn ? -amount : amount,
-          ),
-        );
-      }
-    }
-
-    lines.sort((a, b) => a.date.compareTo(b.date));
-    return lines;
   }
 
   List<String> get _productStatementProductNames {
@@ -1294,220 +1327,128 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   _ProductStatementReport get _productStatementReport {
-    final productName = _selectedStatementProduct;
-    if (productName == null || productName.isEmpty) {
-      return const _ProductStatementReport(openingBalance: 0, entries: []);
-    }
-
-    final fromDate = DateTime(
-      _productStatementFromDate.year,
-      _productStatementFromDate.month,
-      _productStatementFromDate.day,
-    );
-    final toDate = DateTime(
-      _productStatementToDate.year,
-      _productStatementToDate.month,
-      _productStatementToDate.day,
-      23,
-      59,
-      59,
-    );
-    final filterByStore = _selectedProductStatementStore != 'All Stores';
-
-    final movements = <_ProductStatementEntry>[];
-    var openingBalance = 0;
-
-    void addMovement({
-      required DateTime date,
-      required String type,
-      required String invoiceNo,
-      required String accountName,
-      required String storeName,
-      required double rate,
-      required int qtyIn,
-      required int qtyOut,
-    }) {
-      if (filterByStore && storeName != _selectedProductStatementStore) {
-        return;
-      }
-      if (date.isBefore(fromDate)) {
-        openingBalance += qtyIn - qtyOut;
-        return;
-      }
-      if (date.isAfter(toDate)) {
-        return;
-      }
-      movements.add(
-        _ProductStatementEntry(
-          date: date,
-          type: type,
-          invoiceNo: invoiceNo,
-          accountName: accountName,
-          storeName: storeName,
-          rate: rate,
-          qtyIn: qtyIn,
-          qtyOut: qtyOut,
-          balance: 0,
-        ),
-      );
-    }
-
-    for (final voucher in _purchaseVouchersRaw) {
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null) {
-        continue;
-      }
-      final invoiceNo = (voucher['invoiceNo'] ?? '').toString();
-      final accountName = (voucher['accountName'] ?? '').toString().trim();
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final name = (item['productName'] ?? '').toString().trim();
-        if (name != productName) {
-          continue;
-        }
-        final qty = (item['qtyPacks'] is num)
-            ? (item['qtyPacks'] as num).toInt()
-            : int.tryParse((item['qtyPacks'] ?? '0').toString()) ?? 0;
-        if (qty == 0) {
-          continue;
-        }
-        final rate = (item['rate'] is num)
-            ? (item['rate'] as num).toDouble()
-            : double.tryParse((item['rate'] ?? '0').toString()) ?? 0;
-        addMovement(
-          date: date,
-          type: 'Purchase',
-          invoiceNo: invoiceNo,
-          accountName: accountName,
-          storeName: (item['storeName'] ?? '').toString().trim(),
-          rate: rate,
-          qtyIn: qty,
-          qtyOut: 0,
-        );
-      }
-    }
-
-    for (final voucher in _saleVouchersRaw) {
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null) {
-        continue;
-      }
-      final invoiceNo = (voucher['voucherNo'] ?? '').toString();
-      final accountName = (voucher['customerName'] ?? '').toString().trim();
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final name = (item['productName'] ?? '').toString().trim();
-        if (name != productName) {
-          continue;
-        }
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        if (qty == 0) {
-          continue;
-        }
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-        addMovement(
-          date: date,
-          type: 'Sale',
-          invoiceNo: invoiceNo,
-          accountName: accountName,
-          storeName: (item['storeName'] ?? '').toString().trim(),
-          rate: qty > 0 ? amount / qty : 0,
-          qtyIn: 0,
-          qtyOut: qty,
-        );
-      }
-    }
-
-    // A return only puts stock back once posted from the Day Book (mirrors
-    // _postSaleReturnEntry's deferred behavior / the Stock Report's gating).
-    for (final voucher in _saleReturnVouchersRaw) {
-      final isPosted = voucher.containsKey('isPosted')
-          ? voucher['isPosted'] == true
-          : true;
-      if (!isPosted) {
-        continue;
-      }
-      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null) {
-        continue;
-      }
-      final invoiceNo = (voucher['voucherNo'] ?? '').toString();
-      final accountName = (voucher['customerName'] ?? '').toString().trim();
-      final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
-      for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
-        final name = (item['productName'] ?? '').toString().trim();
-        if (name != productName) {
-          continue;
-        }
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        if (qty == 0) {
-          continue;
-        }
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-        addMovement(
-          date: date,
-          type: 'Sale Return',
-          invoiceNo: invoiceNo,
-          accountName: accountName,
-          storeName: (item['storeName'] ?? '').toString().trim(),
-          rate: qty > 0 ? amount / qty : 0,
-          qtyIn: qty,
-          qtyOut: 0,
-        );
-      }
-    }
-
-    movements.sort((a, b) => a.date.compareTo(b.date));
-
-    var runningBalance = openingBalance;
-    final entries = movements.map((movement) {
-      runningBalance += movement.qtyIn - movement.qtyOut;
-      return _ProductStatementEntry(
-        date: movement.date,
-        type: movement.type,
-        invoiceNo: movement.invoiceNo,
-        accountName: movement.accountName,
-        storeName: movement.storeName,
-        rate: movement.rate,
-        qtyIn: movement.qtyIn,
-        qtyOut: movement.qtyOut,
-        balance: runningBalance,
-      );
-    }).toList();
-
     return _ProductStatementReport(
-      openingBalance: openingBalance,
-      entries: entries,
+      openingBalance: _productStatementOpeningBalance,
+      entries: _productStatementEntries,
     );
   }
 
-  List<_ProfitReportRow> get _profitReportRows {
+  Future<void> _loadProductStatementData() async {
+    if (_storeNameToId.isEmpty) {
+      final stores = await _fetchStoresRaw();
+      for (final s in stores) {
+        final name = (s['name'] ?? '').toString().trim();
+        final id = (s['id'] ?? '').toString();
+        if (name.isNotEmpty && id.isNotEmpty) {
+          _storeNameToId[name] = id;
+        }
+      }
+    }
+
+    final productName = _selectedStatementProduct;
+    if (productName == null || productName.isEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _productStatementOpeningBalance = 0;
+        _productStatementEntries = [];
+      });
+      return;
+    }
+
+    final productId = _productInfoMap.keys.contains(productName)
+        ? await _resolveProductIdByName(productName)
+        : null;
+
+    if (productId == null) {
+      if (!mounted) return;
+      setState(() {
+        _productStatementOpeningBalance = 0;
+        _productStatementEntries = [];
+      });
+      return;
+    }
+
+    final storeId = _selectedProductStatementStore == 'All Stores'
+        ? null
+        : _storeNameToId[_selectedProductStatementStore];
+
+    final fromStr = _formatDate(_productStatementFromDate);
+    final toStr = _formatDate(_productStatementToDate);
+
+    final query = <String, String>{
+      'productId': productId,
+      'fromDate': fromStr,
+      'toDate': toStr,
+      if (storeId != null) 'storeId': storeId,
+    };
+
+    try {
+      final data = await _apiClient
+          .get('/reports/product-statement', query: query) as Map<String, dynamic>;
+
+      final opening = (data['openingBalance'] is num)
+          ? (data['openingBalance'] as num).toInt()
+          : int.tryParse(data['openingBalance'].toString()) ?? 0;
+
+      final rawEntries = (data['entries'] as List? ?? []);
+      final entries = rawEntries.map((e) {
+        final m = Map<String, dynamic>.from(e as Map);
+        return _ProductStatementEntry(
+          date: DateTime.tryParse(m['date']?.toString() ?? '') ?? DateTime.now(),
+          type: (m['type'] ?? '').toString(),
+          invoiceNo: (m['invoiceNo'] ?? '').toString(),
+          accountName: (m['accountName'] ?? '').toString(),
+          storeName: (m['storeName'] ?? '').toString(),
+          rate: (m['rate'] is num)
+              ? (m['rate'] as num).toDouble()
+              : double.tryParse(m['rate'].toString()) ?? 0,
+          qtyIn: (m['qtyIn'] is num)
+              ? (m['qtyIn'] as num).toInt()
+              : int.tryParse(m['qtyIn'].toString()) ?? 0,
+          qtyOut: (m['qtyOut'] is num)
+              ? (m['qtyOut'] as num).toInt()
+              : int.tryParse(m['qtyOut'].toString()) ?? 0,
+          balance: (m['balance'] is num)
+              ? (m['balance'] as num).toInt()
+              : int.tryParse(m['balance'].toString()) ?? 0,
+        );
+      }).toList();
+
+      if (!mounted) return;
+      setState(() {
+        _productStatementOpeningBalance = opening;
+        _productStatementEntries = entries;
+      });
+    } catch (e) {
+      debugPrint('[ProductStatement] Failed: $e');
+      if (!mounted) return;
+      setState(() {
+        _productStatementOpeningBalance = 0;
+        _productStatementEntries = [];
+      });
+    }
+  }
+
+  final Map<String, String> _productIdByName = {};
+  Future<String?> _resolveProductIdByName(String name) async {
+    if (_productIdByName.containsKey(name)) return _productIdByName[name];
+    try {
+      final data = await _apiClient.get('/products');
+      for (final p in (data as List)) {
+        final m = Map<String, dynamic>.from(p as Map);
+        final pname = (m['ProductName'] ?? m['productName'] ?? '').toString();
+        final pid = (m['ProductID'] ?? m['productId'] ?? '').toString();
+        if (pname.isNotEmpty && pid.isNotEmpty) {
+          _productIdByName[pname] = pid;
+        }
+      }
+    } catch (e) {
+      debugPrint('[ProductStatement] Failed to fetch products: $e');
+    }
+    return _productIdByName[name];
+  }
+
+ List<_ProfitReportRow> get _profitReportRows {
     final fromDate = DateTime(
       _profitReportFromDate.year,
       _profitReportFromDate.month,
@@ -1517,47 +1458,33 @@ class _ReportsPageState extends State<ReportsPage> {
       _profitReportToDate.year,
       _profitReportToDate.month,
       _profitReportToDate.day,
-      23,
-      59,
-      59,
+      23, 59, 59,
     );
 
     final rows = <_ProfitReportRow>[];
+
+    // 1. PROCESS SALES (Positive values)
     for (final voucher in _saleVouchersRaw) {
       final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) {
-        continue;
-      }
+      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) continue;
+
       final invoiceNo = (voucher['voucherNo'] ?? '').toString();
       final items = voucher['items'];
-      if (items is! List) {
-        continue;
-      }
+      if (items is! List) continue;
+
       for (final item in items) {
-        if (item is! Map) {
-          continue;
-        }
+        if (item is! Map) continue;
         final productName = (item['productName'] ?? '').toString().trim();
-        if (productName.isEmpty) {
-          continue;
-        }
+        if (productName.isEmpty) continue;
+
         final info = _productInfoFor(productName);
         if (_selectedProfitReportCompany != 'All Companies' &&
-            info.company != _selectedProfitReportCompany) {
-          continue;
-        }
-        final qty = (item['qty'] is num)
-            ? (item['qty'] as num).toInt()
-            : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-        final rate = (item['rate'] is num)
-            ? (item['rate'] as num).toDouble()
-            : double.tryParse((item['rate'] ?? '0').toString()) ?? 0;
-        final amount = (item['amount'] is num)
-            ? (item['amount'] as num).toDouble()
-            : double.tryParse((item['amount'] ?? '0').toString()) ?? 0;
-        final discount = (item['discountAmount'] is num)
-            ? (item['discountAmount'] as num).toDouble()
-            : double.tryParse((item['discountAmount'] ?? '0').toString()) ?? 0;
+            info.company != _selectedProfitReportCompany) continue;
+
+        final qty = _toDouble(item['qty']).toInt();
+        final rate = _toDouble(item['rate']);
+        final amount = _toDouble(item['amount']);
+        final discount = _toDouble(item['discountAmount']);
         final totalCost = info.purchasePrice * qty;
 
         rows.add(
@@ -1567,12 +1494,54 @@ class _ReportsPageState extends State<ReportsPage> {
             productName: productName,
             company: info.company,
             pricePerUnit: rate,
-            qty: qty,
-            amount: amount,
-            discount: discount,
+            qty: qty, // Positive
+            amount: amount, // Positive
+            discount: discount, // Positive
             costPerUnit: info.purchasePrice,
-            totalCost: totalCost,
-            profit: amount - discount - totalCost,
+            totalCost: totalCost, // Positive
+            profit: amount - discount - totalCost, // Positive
+          ),
+        );
+      }
+    }
+
+    // 👇 2. PROCESS SALE RETURNS (Negative values)
+    for (final voucher in _saleReturnVouchersRaw) {
+      final date = DateTime.tryParse((voucher['date'] ?? '').toString());
+      if (date == null || date.isBefore(fromDate) || date.isAfter(toDate)) continue;
+
+      final invoiceNo = (voucher['voucherNo'] ?? '').toString();
+      final items = voucher['items'];
+      if (items is! List) continue;
+
+      for (final item in items) {
+        if (item is! Map) continue;
+        final productName = (item['productName'] ?? '').toString().trim();
+        if (productName.isEmpty) continue;
+
+        final info = _productInfoFor(productName);
+        if (_selectedProfitReportCompany != 'All Companies' &&
+            info.company != _selectedProfitReportCompany) continue;
+
+        final qty = _toDouble(item['qty']).toInt();
+        final rate = _toDouble(item['rate']);
+        final amount = _toDouble(item['amount']);
+        final discount = _toDouble(item['discountAmount']);
+        final totalCost = info.purchasePrice * qty;
+
+        rows.add(
+          _ProfitReportRow(
+            date: date,
+            invoiceNo: invoiceNo,
+            productName: productName,
+            company: info.company,
+            pricePerUnit: rate,
+            qty: -qty, // 👈 NEGATIVE
+            amount: -amount, // 👈 NEGATIVE
+            discount: -discount, // 👈 NEGATIVE
+            costPerUnit: info.purchasePrice,
+            totalCost: -totalCost, // 👈 NEGATIVE
+            profit: -(amount - discount - totalCost), // 👈 NEGATIVE
           ),
         );
       }
@@ -1582,57 +1551,59 @@ class _ReportsPageState extends State<ReportsPage> {
     return rows;
   }
 
-  Future<void> _loadDayBookData() async {
-    final saleKey = await _businessContextService.scopedKey('sale_vouchers');
-    final purchaseKey =
-        await _businessContextService.scopedKey('purchase_vouchers');
-    final voucherKey = await _businessContextService.scopedKey('vouchers');
-    final saleReturnKey =
-        await _businessContextService.scopedKey('sale_return_vouchers');
 
-    final saleList = await _persistenceService.loadList<Map<String, dynamic>>(
-      saleKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final purchaseList =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      purchaseKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final voucherList =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      voucherKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final saleReturnList =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      saleReturnKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
+  Future<void> _loadDayBookData() async {
+    final purchaseList = await _fetchPurchaseVouchersRaw();
+    final saleList = await _fetchSaleVouchersRaw();
+    final saleReturnList = await _fetchSaleReturnVouchersRaw();
+
+    List<Map<String, dynamic>> voucherList = [];
+    try {
+      final apiData = await _apiClient.get('/vouchers');
+      voucherList = (apiData as List).map((json) {
+        final map = Map<String, dynamic>.from(json);
+        final isReceipt = map['RefType'] == 1;
+        final customerName = isReceipt
+            ? (map['FromAcctName'] ?? 'Unknown')
+            : (map['ToAcctName'] ?? 'Unknown');
+        return {
+          'id': map['DetailID'].toString(),
+          'voucherNo': map['VouchNo'] ?? '',
+          'date': map['Date'] ?? '',
+          'customerName': customerName,
+          'address': '',
+          'city': '',
+          'amountReceived': map['amount'] ?? 0,
+          'isPosted': map['IsPosted'] == 1,
+        };
+      }).toList();
+    } catch (e) {
+      debugPrint('[DayBook] Failed to load vouchers from API: $e');
+    }
+
+    debugPrint('[DayBook] Counts → sales=${saleList.length}, '
+        'purchases=${purchaseList.length}, '
+        'saleReturns=${saleReturnList.length}, '
+        'vouchers=${voucherList.length}');
 
     final rows = <_DayBookRow>[];
     for (final item in saleList) {
-      final rawItems = item['items'];
-      double total = 0;
-      if (rawItems is List) {
-        for (final entry in rawItems) {
-          if (entry is Map) {
-            total += _toDouble(entry['amount']);
-          }
-        }
-      }
-      final discount = _toDouble(item['discount']);
-      final customerName = (item['customerName'] ?? '').toString();
-      final isPosted = item['isPosted'] == true;
+      double total = _toDouble(item['totalAmount'] ?? item['Amount']);
+
+      final discount = _toDouble(item['discount'] ?? item['Discount']);
+      final customerName =
+          (item['customerName'] ?? item['CustomerName'] ?? '').toString();
+      final isPosted = item['isPosted'] == true || item['IsPosted'] == 1;
       rows.add(
         _DayBookRow(
           id: (item['id'] ?? item['voucherNo'] ?? '').toString(),
-          invoiceNo: (item['voucherNo'] ?? '').toString(),
-          date: DateTime.tryParse((item['date'] ?? '').toString()) ??
+          invoiceNo: (item['voucherNo'] ?? item['InvoiceNo'] ?? '').toString(),
+          date: DateTime.tryParse(
+                  (item['date'] ?? item['Date'] ?? '').toString()) ??
               DateTime.now(),
           customerName: customerName,
-          address: (item['address'] ?? '').toString(),
-          city: (item['city'] ?? '').toString(),
+          address: (item['address'] ?? item['Address'] ?? '').toString(),
+          city: (item['city'] ?? item['City'] ?? '').toString(),
           amount: total,
           discount: discount,
           netAmount: (total - discount).clamp(0, double.infinity),
@@ -1643,29 +1614,20 @@ class _ReportsPageState extends State<ReportsPage> {
     }
 
     for (final item in saleReturnList) {
-      final rawItems = item['items'];
-      double total = 0;
-      if (rawItems is List) {
-        for (final entry in rawItems) {
-          if (entry is Map) {
-            total += _toDouble(entry['amount']);
-          }
-        }
-      }
-      // Returns saved before posting existed already had their stock applied
-      // at save time, so treat a missing isPosted flag as posted.
-      final isPosted = item.containsKey('isPosted')
-          ? item['isPosted'] == true
-          : true;
+      double total = _toDouble(item['totalAmount'] ?? item['Amount']);
+
+      final isPosted = item['isPosted'] == true || item['IsPosted'] == 1;
       rows.add(
         _DayBookRow(
           id: (item['id'] ?? item['voucherNo'] ?? '').toString(),
-          invoiceNo: (item['voucherNo'] ?? '').toString(),
-          date: DateTime.tryParse((item['date'] ?? '').toString()) ??
+          invoiceNo: (item['voucherNo'] ?? item['InvoiceNo'] ?? '').toString(),
+          date: DateTime.tryParse(
+                  (item['date'] ?? item['Date'] ?? '').toString()) ??
               DateTime.now(),
-          customerName: (item['customerName'] ?? '').toString(),
-          address: (item['address'] ?? '').toString(),
-          city: (item['city'] ?? '').toString(),
+          customerName:
+              (item['customerName'] ?? item['CustomerName'] ?? '').toString(),
+          address: (item['address'] ?? item['Address'] ?? '').toString(),
+          city: (item['city'] ?? item['City'] ?? '').toString(),
           amount: total,
           discount: 0,
           netAmount: total,
@@ -1677,22 +1639,23 @@ class _ReportsPageState extends State<ReportsPage> {
 
     for (final item in purchaseList) {
       final invoiceNo = (item['invoiceNo'] ?? '').toString();
-      if (invoiceNo.startsWith('POR-')) {
-        continue;
-      }
-      final total = _toDouble(item['totalAmount']);
-      final discount = _toDouble(item['discount']);
-      final customerName = (item['accountName'] ?? '').toString();
-      final isPosted = item['isPosted'] == true;
+      if (invoiceNo.startsWith('POR-')) continue;
+
+      final total = _toDouble(item['totalAmount'] ?? item['Amount']);
+      final discount = _toDouble(item['discount'] ?? item['Discount']);
+      final customerName =
+          (item['accountName'] ?? item['AcctName'] ?? '').toString();
+      final isPosted = item['isPosted'] == true || item['IsPosted'] == 1;
       rows.add(
         _DayBookRow(
           id: (item['id'] ?? item['invoiceNo'] ?? '').toString(),
           invoiceNo: invoiceNo,
-          date: DateTime.tryParse((item['date'] ?? '').toString()) ??
+          date: DateTime.tryParse(
+                  (item['date'] ?? item['Date'] ?? '').toString()) ??
               DateTime.now(),
           customerName: customerName,
-          address: (item['address'] ?? '').toString(),
-          city: '',
+          address: (item['address'] ?? item['Address'] ?? '').toString(),
+          city: (item['city'] ?? item['City'] ?? '').toString(),
           amount: total,
           discount: discount,
           netAmount: (total - discount).clamp(0, double.infinity),
@@ -1731,9 +1694,7 @@ class _ReportsPageState extends State<ReportsPage> {
         .toList()
       ..sort();
 
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
 
     setState(() {
       _dayBookRows = rows;
@@ -1746,57 +1707,38 @@ class _ReportsPageState extends State<ReportsPage> {
 
   Future<void> _loadCashBookData() async {
     final voucherKey = await _businessContextService.scopedKey('vouchers');
-    final closuresKey =
-        await _businessContextService.scopedKey('cash_book_closures');
     final vouchers = await _persistenceService.loadList<Map<String, dynamic>>(
       voucherKey,
       (json) => Map<String, dynamic>.from(json),
     );
-    final closures = await _persistenceService.loadList<Map<String, dynamic>>(
-      closuresKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    closures.sort((a, b) =>
-        (a['date'] ?? '').toString().compareTo((b['date'] ?? '').toString()));
 
-    if (!mounted) {
-      return;
+    // FETCH OPENING BALANCE FROM DATABASE
+    double dbOpening = 0.0;
+    try {
+      final formattedDate = _formatDate(_cashBookDate);
+      final res = await _apiClient.get('/reports/closing-details?date=$formattedDate');
+      dbOpening = _toDouble(res['openingAmount']);
+    } catch (e) {
+      debugPrint('[CashBook] Failed to fetch DB opening balance: $e');
     }
+
+    if (!mounted) return;
 
     setState(() {
       _cashVouchersRaw = vouchers;
-      _cashBookClosures = closures;
+      _dbOpeningBalance = dbOpening; // 👈 Save it to state
     });
   }
 
   DateTime _dateOnly(DateTime date) =>
       DateTime(date.year, date.month, date.day);
 
-  // The Cash Book only ever shows the current open business day; once closed
-  // via "Close Day" it can't be reopened and the next day starts fresh.
-  DateTime get _cashBookActiveDate {
-    if (_cashBookClosures.isEmpty) {
-      return _dateOnly(DateTime.now());
-    }
-    final lastClosedDate =
-        DateTime.tryParse((_cashBookClosures.last['date'] ?? '').toString()) ??
-            _dateOnly(DateTime.now());
-    return _dateOnly(lastClosedDate).add(const Duration(days: 1));
-  }
-
-  double get _cashBookOpeningBalance {
-    if (_cashBookClosures.isEmpty) {
-      return 0;
-    }
-    return _toDouble(_cashBookClosures.last['closingBalance']);
-  }
-
-  // Voucher type (Cash Receipt/Cash Paid/Journal) is derived from the
-  // voucherNo prefix (CR-/CP-/JV-). Journal vouchers are shown for visibility
-  // only — they don't move actual cash so they don't affect cashIn/cashOut/balance.
-  _CashBookReport get _cashBookReport {
-    final activeDate = _cashBookActiveDate;
-    final openingBalance = _cashBookOpeningBalance;
+ _CashBookReport get _cashBookReport {
+    // Use the selected date from the picker
+    final activeDate = _dateOnly(_cashBookDate);
+     
+    // 👇 USE THE FETCHED DB BALANCE (Removed the duplicate declarations here)
+    double openingBalance = _dbOpeningBalance; 
 
     final entries = <_CashBookEntry>[];
 
@@ -1805,15 +1747,12 @@ class _ReportsPageState extends State<ReportsPage> {
         date.month == activeDate.month &&
         date.day == activeDate.day;
 
+    // Process Sales
     for (final sale in _saleVouchersRaw) {
       final cashReceived = _toDouble(sale['cashReceived']);
-      if (cashReceived <= 0) {
-        continue;
-      }
+      if (cashReceived <= 0) continue;
       final date = DateTime.tryParse((sale['date'] ?? '').toString());
-      if (date == null || !isSameDay(date)) {
-        continue;
-      }
+      if (date == null || !isSameDay(date)) continue;
       entries.add(
         _CashBookEntry(
           date: date,
@@ -1827,15 +1766,12 @@ class _ReportsPageState extends State<ReportsPage> {
       );
     }
 
+    // Process Purchases
     for (final purchase in _purchaseVouchersRaw) {
       final cashPaid = _toDouble(purchase['cashPaid']);
-      if (cashPaid <= 0) {
-        continue;
-      }
+      if (cashPaid <= 0) continue;
       final date = DateTime.tryParse((purchase['date'] ?? '').toString());
-      if (date == null || !isSameDay(date)) {
-        continue;
-      }
+      if (date == null || !isSameDay(date)) continue;
       entries.add(
         _CashBookEntry(
           date: date,
@@ -1849,17 +1785,12 @@ class _ReportsPageState extends State<ReportsPage> {
       );
     }
 
+    // Process Vouchers
     for (final voucher in _cashVouchersRaw) {
       final date = DateTime.tryParse((voucher['date'] ?? '').toString());
-      if (date == null || !isSameDay(date)) {
-        continue;
-      }
+      if (date == null || !isSameDay(date)) continue;
       final amount = _toDouble(voucher['amountReceived']);
-      if (amount <= 0) {
-        continue;
-      }
-      // Voucher type isn't stored explicitly; it's encoded as a voucherNo
-      // prefix by vouchers_page.dart's _voucherPrefix (CR/CP/JV).
+      if (amount <= 0) continue;
       final voucherNo = (voucher['voucherNo'] ?? '').toString();
       final normalizedNo = voucherNo.trim().toUpperCase();
       final isJournal = normalizedNo.startsWith('JV-');
@@ -1867,9 +1798,7 @@ class _ReportsPageState extends State<ReportsPage> {
       entries.add(
         _CashBookEntry(
           date: date,
-          type: isJournal
-              ? 'Journal'
-              : (isCashPaid ? 'Cash Paid' : 'Cash Received'),
+          type: isJournal ? 'Journal' : (isCashPaid ? 'Cash Paid' : 'Cash Received'),
           refNo: voucherNo,
           particulars: (voucher['customerName'] ?? '').toString(),
           cashIn: (!isJournal && !isCashPaid) ? amount : 0,
@@ -1904,76 +1833,53 @@ class _ReportsPageState extends State<ReportsPage> {
         date: activeDate, openingBalance: openingBalance, entries: result);
   }
 
-  Future<void> _closeCashBookDay() async {
-    final report = _cashBookReport;
-    final totalCashIn =
-        report.entries.fold<double>(0, (sum, e) => sum + e.cashIn);
-    final totalCashOut =
-        report.entries.fold<double>(0, (sum, e) => sum + e.cashOut);
-
-    final confirmed = await showDialog<bool>(
+ Future<void> _closeCashBookDay() async {
+    final confirm = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Close Day'),
-        content: Text(
-          'Close ${_formatDate(report.date)} with closing balance '
-          '${report.closingBalance.toStringAsFixed(2)}?\n\n'
-          'This day cannot be reopened. The next business day will start '
-          'with this amount as its opening balance.',
-        ),
+      builder: (context) => AlertDialog(
+        title: const Text('Close Day?'),
+        content: const Text('You will not be able to log in for this date again.'),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Close Day'),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true), 
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            child: const Text('Yes, Close Day')
           ),
         ],
       ),
     );
 
-    if (confirmed != true) {
-      return;
+    if (confirm != true) return;
+
+    try {
+      // 👇 Use actual data from the report
+      final currentReport = _cashBookReport;
+      double openingBal = currentReport.openingBalance; 
+      double closingBal = currentReport.closingBalance; 
+
+      await _apiClient.post('/reports/close-day', body: {
+        'openingAmount': openingBal,
+        'closingAmount': closingBal,
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Day Closed Successfully!'), backgroundColor: Colors.green),
+        );
+
+        // Instantly log them out and send them back to the Login Page
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (context) => LoginPage()),
+          (route) => false,
+        );
+      }
+    } catch (e) {
+       debugPrint("🔥 FLUTTER CLOSE DAY ERROR: $e"); // 👈 ADD THIS
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
+      }
     }
-
-    final closuresKey =
-        await _businessContextService.scopedKey('cash_book_closures');
-    final closures = [
-      ..._cashBookClosures,
-      {
-        'date': _formatIsoDate(report.date),
-        'openingBalance': report.openingBalance,
-        'closingBalance': report.closingBalance,
-        'totalCashIn': totalCashIn,
-        'totalCashOut': totalCashOut,
-        'closedAt': DateTime.now().toIso8601String(),
-        'closedBy': AuthService().currentUser?.username ?? 'Unknown',
-      },
-    ];
-
-    await _persistenceService.saveList<Map<String, dynamic>>(
-      closuresKey,
-      closures,
-      (entry) => entry,
-    );
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _cashBookClosures = closures;
-    });
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Day closed. Cash Book moved to ${_formatDate(_cashBookActiveDate)}.',
-        ),
-      ),
-    );
   }
 
   String _formatIsoDate(DateTime date) {
@@ -2017,7 +1923,6 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   List<_DayBookRow> get _filteredDayBookRows {
-    // Sale returns are listed inside the sale section of the day book.
     final rows = _dayBookRows
         .where((row) => _selectedDayBookEntry == 'sale'
             ? (row.type == 'sale' || row.type == 'saleReturn')
@@ -2035,17 +1940,28 @@ class _ReportsPageState extends State<ReportsPage> {
         await _openDayBookEdit(row);
         break;
       case 'post':
-        if (row.type == 'sale') {
-          await _postSaleEntry(row.invoiceNo);
-        } else if (row.type == 'saleReturn') {
-          await _postSaleReturnEntry(row.invoiceNo);
-        } else if (row.type == 'purchase') {
-          await _postPurchaseEntry(row.invoiceNo);
-        } else {
-          await _postVoucherEntry(row.invoiceNo);
+        try {
+          if (row.type == 'sale') {
+            await _postSaleEntry(row.invoiceNo);
+          } else if (row.type == 'saleReturn') {
+            await _postSaleReturnEntry(row.invoiceNo);
+          } else if (row.type == 'purchase') {
+            await _postPurchaseEntry(row.invoiceNo);
+          } else {
+            await _postVoucherEntry(row.id, row.invoiceNo);
+          }
+          await _loadDayBookData();
+        }  catch (e) {
+          // 👇 SHOW THE ERROR TO THE USER
+          debugPrint('[DayBook Post Error] $e');
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(backgroundColor: Colors.red, content: Text('Failed to post: $e')),
+            );
+          }
         }
-        await _loadDayBookData();
         break;
+
       case 'print':
         await _printDayBookRow(row);
         break;
@@ -2071,7 +1987,10 @@ class _ReportsPageState extends State<ReportsPage> {
     } else if (row.type == 'purchase') {
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => const PurchasePage(initialMode: PurchaseFormMode.history),
+          builder: (_) => PurchaseFormPage(
+            mode: PurchaseFormMode.edit,
+            initialVoucherId: row.id,
+          ),
         ),
       );
     } else if (row.type == 'saleReturn') {
@@ -2083,10 +2002,13 @@ class _ReportsPageState extends State<ReportsPage> {
     } else {
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => const VouchersPage(initialSubmenu: VoucherSubmenu.voucherList),
+          builder: (_) =>
+              const VouchersPage(initialSubmenu: VoucherSubmenu.voucherList),
         ),
       );
     }
+
+    await _loadDayBookData();
   }
 
   Future<void> _deleteDayBookRow(_DayBookRow row) async {
@@ -2107,36 +2029,45 @@ class _ReportsPageState extends State<ReportsPage> {
         ],
       ),
     );
-    if (confirmed != true) {
+    if (confirmed != true) return;
+
+    if (row.type == 'purchase') {
+      try {
+        await _apiClient.delete('/purchases/${row.id}');
+      } catch (e) {
+        debugPrint('[Delete] ✗ Failed to delete purchase ${row.invoiceNo}: $e');
+        return;
+      }
+      await _loadDayBookData();
       return;
     }
 
-    final key = await _businessContextService.scopedKey(
-      row.type == 'sale'
-          ? 'sale_vouchers'
-          : row.type == 'saleReturn'
-              ? 'sale_return_vouchers'
-              : row.type == 'purchase'
-                  ? 'purchase_vouchers'
-                  : 'vouchers',
-    );
-    final entries = await _persistenceService.loadList<Map<String, dynamic>>(
-      key,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final nextEntries = entries.where((entry) {
-      final number = (entry[row.type == 'sale' ? 'voucherNo' : 'invoiceNo'] ??
-              entry['voucherNo'] ??
-              '')
-          .toString();
-      return number != row.invoiceNo;
-    }).toList();
-    await _persistenceService.saveList<Map<String, dynamic>>(
-      key,
-      nextEntries,
-      (entry) => entry,
-    );
-    await _loadDayBookData();
+    if (row.type == 'sale' || row.type == 'saleReturn') {
+      try {
+        await _apiClient.delete('/invoices/${row.id}');
+      } catch (e) {
+        debugPrint('[Delete] ✗ Failed to delete ${row.invoiceNo}: $e');
+      }
+      await _loadDayBookData();
+      return;
+    }
+
+    if (row.type == 'vouchers') {
+      try {
+        await _apiClient.delete('/vouchers/${row.id}');
+        debugPrint('[Delete] ✓ Deleted voucher ${row.invoiceNo}');
+      } catch (e) {
+        debugPrint('[Delete] ✗ Failed to delete voucher ${row.invoiceNo}: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Delete failed: $e')),
+          );
+        }
+        return;
+      }
+      await _loadDayBookData();
+      return;
+    }
   }
 
   pw.Document _dayBookPdf(_DayBookRow row) {
@@ -2148,7 +2079,8 @@ class _ReportsPageState extends State<ReportsPage> {
           crossAxisAlignment: pw.CrossAxisAlignment.start,
           children: [
             pw.Text('Day Book Entry',
-                style: pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold)),
+                style:
+                    pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 18),
             pw.Text('Invoice No: ${row.invoiceNo}'),
             pw.Text('Date: ${_formatDate(row.date)}'),
@@ -2182,7 +2114,7 @@ class _ReportsPageState extends State<ReportsPage> {
 
   Future<void> _saveDayBookPdf(_DayBookRow row) async {
     final bytes = await _dayBookPdf(row).save();
-    await FilePicker.saveFile(
+    await FilePicker.platform.saveFile(
       dialogTitle: 'Save Day Book PDF',
       fileName: '${row.invoiceNo}_day_book.pdf',
       type: FileType.custom,
@@ -2197,8 +2129,6 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _postAllVisibleEntries() async {
-    // Post every unposted entry across all types (not just the selected tab)
-    // so switching tabs isn't required to fully post the day book.
     final rows = _dayBookRows
         .where(_matchesDayBookFilters)
         .where((row) => row.posted != 'Yes')
@@ -2225,7 +2155,7 @@ class _ReportsPageState extends State<ReportsPage> {
           await _postPurchaseEntry(row.invoiceNo);
           break;
         case 'vouchers':
-          await _postVoucherEntry(row.invoiceNo);
+          await _postVoucherEntry(row.id, row.invoiceNo);
           break;
       }
     }
@@ -2239,8 +2169,6 @@ class _ReportsPageState extends State<ReportsPage> {
     }
   }
 
-  // Runs [action] only after every previously queued posting operation has
-  // finished, so concurrent Post taps can't read-then-overwrite each other.
   Future<T> _runExclusive<T>(Future<T> Function() action) {
     final result = _postingChain.then((_) => action());
     _postingChain = result.then((_) {}, onError: (_) {});
@@ -2252,52 +2180,30 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _postSaleEntryImpl(String voucherNo) async {
-    final saleKey = await _businessContextService.scopedKey('sale_vouchers');
-    final sales = await _persistenceService.loadList<Map<String, dynamic>>(
-      saleKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    var updated = false;
-    final itemsToApply = <MapEntry<String, int>>[];
-    final nextSales = sales.map((entry) {
-      final currentNo = (entry['voucherNo'] ?? '').toString();
-      if (currentNo != voucherNo) {
-        return entry;
+    final sales = await _fetchSaleVouchersRaw();
+    Map<String, dynamic>? match;
+    for (final entry in sales) {
+      if ((entry['voucherNo'] ?? '').toString() == voucherNo) {
+        match = entry;
+        break;
       }
-      if (entry['isPosted'] == true) {
-        return entry;
-      }
-      final rawItems = entry['items'];
-      if (rawItems is List) {
-        for (final item in rawItems) {
-          if (item is Map) {
-            final productName = (item['productName'] ?? '').toString();
-            final qty = (item['qty'] is num)
-                ? (item['qty'] as num).toInt()
-                : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-            if (productName.isNotEmpty && qty > 0) {
-              itemsToApply.add(MapEntry(productName, -qty));
-            }
-          }
-        }
-      }
-      entry['isPosted'] = true;
-      updated = true;
-      return entry;
-    }).toList();
+    }
+    if (match == null || match['isPosted'] == true) {
+      return;
+    }
 
-    if (updated) {
-      for (final item in itemsToApply) {
-        await _businessContextService.updateProductStock(
-          productName: item.key,
-          qtyDelta: item.value,
-        );
-      }
-      await _persistenceService.saveList<Map<String, dynamic>>(
-        saleKey,
-        nextSales,
-        (entry) => entry,
-      );
+    final id = (match['id'] ?? '').toString();
+    if (id.isEmpty) {
+      debugPrint('[Post] Cannot post sale $voucherNo — no id');
+      return;
+    }
+
+    try {
+      await _apiClient.put('/invoices/$id/post', body: {'isPosted': true});
+      debugPrint('[Post] ✓ Posted sale: $voucherNo (id=$id)');
+    } catch (e) {
+      debugPrint('[Post] ✗ Failed to post sale $voucherNo: $e');
+      rethrow;
     }
   }
 
@@ -2306,54 +2212,30 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _postSaleReturnEntryImpl(String voucherNo) async {
-    final returnKey =
-        await _businessContextService.scopedKey('sale_return_vouchers');
-    final returns = await _persistenceService.loadList<Map<String, dynamic>>(
-      returnKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    var updated = false;
-    final itemsToApply = <MapEntry<String, int>>[];
-    final nextReturns = returns.map((entry) {
-      final currentNo = (entry['voucherNo'] ?? '').toString();
-      if (currentNo != voucherNo) {
-        return entry;
+    final returns = await _fetchSaleReturnVouchersRaw();
+    Map<String, dynamic>? match;
+    for (final entry in returns) {
+      if ((entry['voucherNo'] ?? '').toString() == voucherNo) {
+        match = entry;
+        break;
       }
-      if (entry['isPosted'] == true) {
-        return entry;
-      }
-      // Posting a sale return puts the returned stock back on the shelf.
-      final rawItems = entry['items'];
-      if (rawItems is List) {
-        for (final item in rawItems) {
-          if (item is Map) {
-            final productName = (item['productName'] ?? '').toString();
-            final qty = (item['qty'] is num)
-                ? (item['qty'] as num).toInt()
-                : int.tryParse((item['qty'] ?? '0').toString()) ?? 0;
-            if (productName.isNotEmpty && qty > 0) {
-              itemsToApply.add(MapEntry(productName, qty));
-            }
-          }
-        }
-      }
-      entry['isPosted'] = true;
-      updated = true;
-      return entry;
-    }).toList();
+    }
+    if (match == null || match['isPosted'] == true) {
+      return;
+    }
 
-    if (updated) {
-      for (final item in itemsToApply) {
-        await _businessContextService.updateProductStock(
-          productName: item.key,
-          qtyDelta: item.value,
-        );
-      }
-      await _persistenceService.saveList<Map<String, dynamic>>(
-        returnKey,
-        nextReturns,
-        (entry) => entry,
-      );
+    final id = (match['id'] ?? '').toString();
+    if (id.isEmpty) {
+      debugPrint('[Post] Cannot post sale return $voucherNo — no id');
+      return;
+    }
+
+    try {
+      await _apiClient.put('/invoices/$id/post', body: {'isPosted': true});
+      debugPrint('[Post] ✓ Posted sale return: $voucherNo (id=$id)');
+    } catch (e) {
+      debugPrint('[Post] ✗ Failed to post sale return $voucherNo: $e');
+      rethrow;
     }
   }
 
@@ -2362,86 +2244,80 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _postPurchaseEntryImpl(String invoiceNo) async {
-    final purchaseKey =
-        await _businessContextService.scopedKey('purchase_vouchers');
-    final purchases = await _persistenceService.loadList<Map<String, dynamic>>(
-      purchaseKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    var updated = false;
-    final itemsToApply = <MapEntry<String, int>>[];
-    final nextPurchases = purchases.map((entry) {
-      final currentNo = (entry['invoiceNo'] ?? '').toString();
-      if (currentNo != invoiceNo) {
-        return entry;
+    final purchases = await _fetchPurchaseVouchersRaw();
+    Map<String, dynamic>? match;
+    
+    // 👈 1. Find the matching purchase
+    for (final entry in purchases) {
+      if ((entry['invoiceNo'] ?? '').toString() == invoiceNo) {
+        match = entry;
+        break;
       }
-      if (currentNo.startsWith('POR-')) {
-        return entry;
-      }
-      if (entry['isPosted'] == true) {
-        return entry;
-      }
-      final isReturn = entry['isReturn'] == true || currentNo.startsWith('PR-');
-      final rawItems = entry['items'];
-      if (rawItems is List) {
-        for (final item in rawItems) {
-          if (item is Map) {
-            final productName = (item['productName'] ?? '').toString();
-            final qty = (item['qtyPacks'] is num)
-                ? (item['qtyPacks'] as num).toInt()
-                : int.tryParse((item['qtyPacks'] ?? '0').toString()) ?? 0;
-            if (productName.isNotEmpty && qty > 0) {
-              itemsToApply.add(MapEntry(productName, isReturn ? -qty : qty));
-            }
-          }
-        }
-      }
-      entry['isPosted'] = true;
-      updated = true;
-      return entry;
-    }).toList();
+    }
 
-    if (updated) {
-      for (final item in itemsToApply) {
-        await _businessContextService.updateProductStock(
-          productName: item.key,
-          qtyDelta: item.value,
-        );
-      }
-      await _persistenceService.saveList<Map<String, dynamic>>(
-        purchaseKey,
-        nextPurchases,
-        (entry) => entry,
-      );
+    // 👈 2. If not found or already posted, stop
+    if (match == null || match['isPosted'] == true) {
+      return;
+    }
+
+    // 👈 3. Extract ID and AcctID safely
+    final id = (match['id'] ?? '').toString();
+    final acctId = match['AcctID'] ?? match['acctId'] ?? match['AcctID']; 
+
+    if (id.isEmpty) {
+      debugPrint('[Post] Cannot post purchase $invoiceNo — no id');
+      return;
+    }
+
+    try {
+      // 👈 4. Post to the backend
+      await _apiClient.post('/purchases/$id/post', body: {
+        'isPosted': true,
+        'AcctID': acctId, 
+      });
+      debugPrint('[Post] ✓ Posted purchase: $invoiceNo (id=$id)');
+    } catch (e) {
+      debugPrint('[Post] ✗ Failed to post purchase $invoiceNo: $e');
+      rethrow;
     }
   }
 
-  Future<void> _postVoucherEntry(String voucherNo) {
-    return _runExclusive(() => _postVoucherEntryImpl(voucherNo));
+
+  Future<void> _postVoucherEntry(String id, String voucherNo) {
+    return _runExclusive(() => _postVoucherEntryImpl(id, voucherNo));
   }
 
-  Future<void> _postVoucherEntryImpl(String voucherNo) async {
-    final vouchersKey = await _businessContextService.scopedKey('vouchers');
-    final vouchers = await _persistenceService.loadList<Map<String, dynamic>>(
-      vouchersKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    var updated = false;
-    final nextVouchers = vouchers.map((entry) {
-      if ((entry['voucherNo'] ?? '').toString() != voucherNo) {
-        return entry;
-      }
-      entry['isPosted'] = true;
-      updated = true;
-      return entry;
-    }).toList();
+ Future<void> _postVoucherEntryImpl(String id, String voucherNo) async {
+    if (id.isEmpty) {
+      debugPrint('[Post] Cannot post voucher $voucherNo — no id');
+      return;
+    }
 
-    if (updated) {
-      await _persistenceService.saveList<Map<String, dynamic>>(
-        vouchersKey,
-        nextVouchers,
-        (entry) => entry,
-      );
+    try {
+      debugPrint('[Post] Attempting to post voucher $voucherNo (ID: $id)...');
+
+      // 👈 CHANGE THIS LINE TO .put
+      await _apiClient.put('/vouchers/$id/post');
+
+      debugPrint('[Post] ✓ Posted voucher: $voucherNo (id=$id)');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Voucher $voucherNo posted successfully!')),
+        );
+      }
+    } catch (e)  {
+      debugPrint('[Post] ✗ Failed to post voucher $voucherNo: $e');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.red,
+            content: Text('Error posting $voucherNo: $e'),
+          ),
+        );
+      }
+      rethrow;
     }
   }
 
@@ -2507,6 +2383,8 @@ class _ReportsPageState extends State<ReportsPage> {
         _purchaseOfProductToDate = picked;
       }
     });
+
+    await _loadPurchaseOfProductData();
   }
 
   Future<void> _pickSaleLedgerDate({required bool isFromDate}) async {
@@ -2549,6 +2427,8 @@ class _ReportsPageState extends State<ReportsPage> {
         _purchaseLedgerToDate = picked;
       }
     });
+
+    await _loadPurchaseLedgerData();
   }
 
   Future<void> _pickProfitReportDate({required bool isFromDate}) async {
@@ -2592,62 +2472,93 @@ class _ReportsPageState extends State<ReportsPage> {
         _productStatementToDate = picked;
       }
     });
+
+    await _loadProductStatementData();
+  }
+
+  EdgeInsets _pagePad(BuildContext context) => EdgeInsets.all(
+      Responsive.value(context, mobile: 8.0, tablet: 12.0, desktop: 16.0));
+
+  // Caps a preferred field width so it never exceeds the visible card width.
+  double _fw(double preferred) {
+    final max = MediaQuery.sizeOf(context).width - 72;
+    return preferred > max ? max : preferred;
   }
 
   @override
   Widget build(BuildContext context) {
+    // 👇 Trigger load only ONCE without causing infinite rebuild loops
+    if (_selectedSubmenu == ReportSubmenu.profitAndLoss && !_hasLoadedPl) {
+      _hasLoadedPl = true;
+      _loadProfitAndLossData();
+    }
+    if (_selectedSubmenu == ReportSubmenu.balanceSheet && !_hasLoadedBs) {
+      _hasLoadedBs = true;
+      _loadBalanceSheetData();
+    }
+
     return SingleChildScrollView(
       child: Column(
         children: [
           MenuHeader(section: MenuSection.reports),
           if (_selectedSubmenu == ReportSubmenu.dayBook)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildDayBookForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.cashBook)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildCashBookForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.stockReport)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildStockReportForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.saleOfProduct)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildSaleOfProductForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.purchaseOfProduct)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildPurchaseOfProductForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.saleLedger)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildSaleLedgerForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.purchaseLedger)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildPurchaseLedgerForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.profitReport)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildProfitReportForm(),
             )
           else if (_selectedSubmenu == ReportSubmenu.productStatement)
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: _buildProductStatementForm(),
+            )
+          else if (_selectedSubmenu == ReportSubmenu.profitAndLoss)
+            Padding(
+              padding: _pagePad(context),
+              child: _buildProfitAndLossForm()
+            )
+          else if (_selectedSubmenu == ReportSubmenu.balanceSheet)
+            Padding(
+              padding: _pagePad(context),
+              child: _buildBalanceSheetForm()
             )
           else
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: _pagePad(context),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -2706,8 +2617,9 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedStockStore,
                   decoration: const InputDecoration(
                     labelText: 'Select Store',
@@ -2732,8 +2644,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedStockCompany,
                   decoration: const InputDecoration(
                     labelText: 'Select Company',
@@ -2760,8 +2673,28 @@ class _ReportsPageState extends State<ReportsPage> {
             ],
           ),
           const SizedBox(height: 18),
-          Row(
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
             children: [
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await _loadStockReportData();
+                    if (mounted) setState(() {});
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
+                ),
+              ),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -2777,7 +2710,6 @@ class _ReportsPageState extends State<ReportsPage> {
                   label: const Text('Print Preview'),
                 ),
               ),
-              const SizedBox(width: 12),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -2898,7 +2830,7 @@ class _ReportsPageState extends State<ReportsPage> {
       generatedAt: generatedAt,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Stock Report',
       fileName: 'stock_report.xlsx',
       type: FileType.custom,
@@ -2906,12 +2838,11 @@ class _ReportsPageState extends State<ReportsPage> {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
     try {
-      final savedPath = savedUri.toFilePath();
       if (!mounted) {
         return;
       }
@@ -3014,7 +2945,7 @@ class _ReportsPageState extends State<ReportsPage> {
       generatedAt: generatedAt,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Product Sale Report',
       fileName: 'product_sale_report.xlsx',
       type: FileType.custom,
@@ -3022,12 +2953,11 @@ class _ReportsPageState extends State<ReportsPage> {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
     try {
-      final savedPath = savedUri.toFilePath();
       if (!mounted) {
         return;
       }
@@ -3149,7 +3079,7 @@ class _ReportsPageState extends State<ReportsPage> {
     final productSlug = (_selectedStatementProduct ?? 'product')
         .replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_')
         .toLowerCase();
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Product Statement',
       fileName: 'product_statement_$productSlug.xlsx',
       type: FileType.custom,
@@ -3157,12 +3087,11 @@ class _ReportsPageState extends State<ReportsPage> {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
     try {
-      final savedPath = savedUri.toFilePath();
       if (!mounted) {
         return;
       }
@@ -3181,32 +3110,48 @@ class _ReportsPageState extends State<ReportsPage> {
 
   _StockReportExportData _currentPurchaseOfProductData() {
     const headers = [
+      'Date',
+      'Invoice No',
       'Product',
       'Company',
-      'Price/Unit',
-      'Total Qty',
-      'Total Amount'
+      'Store',
+      'Account',
+      'Qty',
+      'Rate',
+      'Amount',
     ];
-    final productRows = _productPurchaseRows;
-    final rows = productRows
+    final detailRows = _productPurchaseDetails;
+    final rows = detailRows
         .map((row) => [
-              row.productName,
+              _formatDate(row.date),
+              row.invoiceNo,
+              row.isReturn ? '${row.productName} (Return)' : row.productName,
               row.company,
-              row.pricePerUnit.toStringAsFixed(2),
-              row.totalQty.toString(),
-              row.totalAmount.toStringAsFixed(2),
+              row.storeName,
+              row.accountName,
+              row.qty.toStringAsFixed(
+                  row.qty == row.qty.roundToDouble() ? 0 : 2),
+              row.rate.toStringAsFixed(2),
+              row.amount.toStringAsFixed(2),
             ])
         .toList();
 
-    if (productRows.isNotEmpty) {
+    if (detailRows.isNotEmpty) {
+      final totalQty =
+          detailRows.fold<double>(0, (sum, row) => sum + row.qty);
+      final totalAmount =
+          detailRows.fold<double>(0, (sum, row) => sum + row.amount);
       rows.add([
         'Grand Total',
         '',
         '',
-        productRows.fold<int>(0, (sum, row) => sum + row.totalQty).toString(),
-        productRows
-            .fold<double>(0, (sum, row) => sum + row.totalAmount)
-            .toStringAsFixed(2),
+        '',
+        '',
+        '',
+        totalQty.toStringAsFixed(
+            totalQty == totalQty.roundToDouble() ? 0 : 2),
+        '',
+        totalAmount.toStringAsFixed(2),
       ]);
     }
 
@@ -3254,7 +3199,7 @@ class _ReportsPageState extends State<ReportsPage> {
       generatedAt: generatedAt,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Product Purchase Report',
       fileName: 'product_purchase_report.xlsx',
       type: FileType.custom,
@@ -3262,12 +3207,11 @@ class _ReportsPageState extends State<ReportsPage> {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
     try {
-      final savedPath = savedUri.toFilePath();
       if (!mounted) {
         return;
       }
@@ -3287,47 +3231,42 @@ class _ReportsPageState extends State<ReportsPage> {
 
   _StockReportExportData _currentSaleLedgerData() {
     const headers = [
-      'Invoice',
       'Date',
+      'Invoice No',
+      'Store',
       'Product',
       'Qty',
-      'Bonus',
+      'SPrice',
       'Amount',
-      'Discount',
-      'Net Amount'
     ];
+
     final lineItems = _saleLedgerLineItems;
     final rows = lineItems
         .map((line) => [
-              line.invoiceNo,
               _formatDate(line.date),
-              line.productName,
+              line.invoiceNo,
+              line.storeName,
+              line.qty < 0
+                  ? '${line.productName} (Return)'
+                  : line.productName,
               line.qty.toString(),
-              line.bonus.toStringAsFixed(2),
+              line.rate.toStringAsFixed(2),
               line.amount.toStringAsFixed(2),
-              line.discount.toStringAsFixed(2),
-              line.netAmount.toStringAsFixed(2),
             ])
         .toList();
 
     if (lineItems.isNotEmpty) {
+      final totalQty = lineItems.fold<int>(0, (sum, line) => sum + line.qty);
+      final totalAmount = lineItems.fold<double>(0, (sum, line) => sum + line.amount);
+
       rows.add([
         'Grand Total',
         '',
         '',
-        lineItems.fold<int>(0, (sum, line) => sum + line.qty).toString(),
-        lineItems
-            .fold<double>(0, (sum, line) => sum + line.bonus)
-            .toStringAsFixed(2),
-        lineItems
-            .fold<double>(0, (sum, line) => sum + line.amount)
-            .toStringAsFixed(2),
-        lineItems
-            .fold<double>(0, (sum, line) => sum + line.discount)
-            .toStringAsFixed(2),
-        lineItems
-            .fold<double>(0, (sum, line) => sum + line.netAmount)
-            .toStringAsFixed(2),
+        '',
+        totalQty.toString(),
+        '',
+        totalAmount.toStringAsFixed(2),
       ]);
     }
 
@@ -3361,29 +3300,43 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   _StockReportExportData _currentPurchaseLedgerData() {
-    const headers = ['Invoice', 'Date', 'Product', 'Qty', 'Rate', 'Amount'];
-    final lineItems = _purchaseLedgerLineItems;
-    final rows = lineItems
-        .map((line) => [
-              line.invoiceNo,
-              _formatDate(line.date),
-              line.productName,
-              line.qty.toString(),
-              line.rate.toStringAsFixed(2),
-              line.amount.toStringAsFixed(2),
+    const headers = [
+      'Date',
+      'Invoice No',
+      'Store',
+      'Product',
+      'Qty',
+      'PPrice',
+      'Amount',
+    ];
+    final detailRows = _purchaseLedgerRows;
+    final rows = detailRows
+        .map((row) => [
+              _formatDate(row.date),
+              row.invoiceNo,
+              row.storeName,
+              row.isReturn ? '${row.productName} (Return)' : row.productName,
+              row.qty.toStringAsFixed(
+                  row.qty == row.qty.roundToDouble() ? 0 : 2),
+              row.rate.toStringAsFixed(2),
+              row.amount.toStringAsFixed(2),
             ])
         .toList();
 
-    if (lineItems.isNotEmpty) {
+    if (detailRows.isNotEmpty) {
+      final totalQty =
+          detailRows.fold<double>(0, (sum, row) => sum + row.qty);
+      final totalAmount =
+          detailRows.fold<double>(0, (sum, row) => sum + row.amount);
       rows.add([
         'Grand Total',
         '',
         '',
-        lineItems.fold<int>(0, (sum, line) => sum + line.qty).toString(),
         '',
-        lineItems
-            .fold<double>(0, (sum, line) => sum + line.amount)
-            .toStringAsFixed(2),
+        totalQty.toStringAsFixed(
+            totalQty == totalQty.roundToDouble() ? 0 : 2),
+        '',
+        totalAmount.toStringAsFixed(2),
       ]);
     }
 
@@ -3750,7 +3703,7 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'FROM DATE',
                   value: _formatDate(_saleOfProductFromDate),
@@ -3758,7 +3711,7 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'TO DATE',
                   value: _formatDate(_saleOfProductToDate),
@@ -3766,8 +3719,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedSaleOfProductCompany,
                   decoration: const InputDecoration(
                     labelText: 'Company',
@@ -3794,8 +3748,28 @@ class _ReportsPageState extends State<ReportsPage> {
             ],
           ),
           const SizedBox(height: 18),
-          Row(
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
             children: [
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await _loadSaleOfProductData();
+                    if (mounted) setState(() {});
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
+                ),
+              ),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -3811,7 +3785,6 @@ class _ReportsPageState extends State<ReportsPage> {
                   label: const Text('Print Preview'),
                 ),
               ),
-              const SizedBox(width: 12),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -3972,19 +3945,18 @@ class _ReportsPageState extends State<ReportsPage> {
             ),
           ),
           const SizedBox(height: 18),
-          SizedBox(
-            height: 560,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 320,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      border: Border.all(color: const Color(0xffdfe3ea)),
+          LayoutBuilder(builder: (context, constraints) {
+            final stacked = constraints.maxWidth < 760;
+            final productPanel = SizedBox(
+                  width: stacked ? double.infinity : 320,
+                  height: stacked ? 360 : null,
+                  child: Material( // 👈 FIXED: Replaced Container with Material
+                    color: Colors.white,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
+                      side: const BorderSide(color: Color(0xffdfe3ea)),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -4024,22 +3996,11 @@ class _ReportsPageState extends State<ReportsPage> {
                                 )
                                 .toList(),
                             onChanged: (value) {
-                              if (value == null) {
-                                return;
-                              }
+                              if (value == null) return;
                               setState(() {
                                 _selectedProductStatementStore = value;
-                                if (value != 'All Stores' &&
-                                    _selectedStatementProduct != null) {
-                                  final storeQty = _storeProductQty[value];
-                                  if (storeQty == null ||
-                                      !storeQty.containsKey(
-                                        _selectedStatementProduct,
-                                      )) {
-                                    _selectedStatementProduct = null;
-                                  }
-                                }
                               });
+                              _loadProductStatementData();
                             },
                           ),
                         ),
@@ -4094,7 +4055,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         Expanded(
                           child: productNames.isEmpty
                               ? const Center(child: Text('No products found'))
-                              : ListView.builder(
+                              : ListView.builder( // 👈 FIXED: No longer needs Material wrapper
                                   itemCount: productNames.length,
                                   itemBuilder: (context, index) {
                                     final name = productNames[index];
@@ -4106,6 +4067,7 @@ class _ReportsPageState extends State<ReportsPage> {
                                         setState(() {
                                           _selectedStatementProduct = name;
                                         });
+                                        _loadProductStatementData();
                                       },
                                       child: Container(
                                         color: isSelected
@@ -4148,10 +4110,8 @@ class _ReportsPageState extends State<ReportsPage> {
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
+                );
+            final statementPanel = Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Wrap(
@@ -4160,7 +4120,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           SizedBox(
-                            width: 200,
+                            width: _fw(200),
                             child: _buildDateField(
                               label: 'FROM DATE',
                               value: _formatDate(_productStatementFromDate),
@@ -4170,13 +4130,33 @@ class _ReportsPageState extends State<ReportsPage> {
                             ),
                           ),
                           SizedBox(
-                            width: 200,
+                            width: _fw(200),
                             child: _buildDateField(
                               label: 'TO DATE',
                               value: _formatDate(_productStatementToDate),
                               onTap: () => _pickProductStatementDate(
                                 isFromDate: false,
                               ),
+                            ),
+                          ),
+                          SizedBox(
+                            height: 44,
+                            child: ElevatedButton.icon(
+                              onPressed: selectedProduct == null
+                                  ? null
+                                  : () async {
+                                      await _loadProductStatementData();
+                                      if (mounted) setState(() {});
+                                    },
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xff7c6fee),
+                                foregroundColor: Colors.white,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                              icon: const Icon(Icons.filter_alt, size: 18),
+                              label: const Text('Filter'),
                             ),
                           ),
                           SizedBox(
@@ -4479,21 +4459,39 @@ class _ReportsPageState extends State<ReportsPage> {
                         ),
                       ),
                     ],
-                  ),
-                ),
-              ],
-            ),
-          ),
+                  );
+            if (stacked) {
+              return Column(
+                children: [
+                  productPanel,
+                  const SizedBox(height: 16),
+                  SizedBox(height: 560, child: statementPanel),
+                ],
+              );
+            }
+            return SizedBox(
+              height: 560,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  productPanel,
+                  const SizedBox(width: 16),
+                  Expanded(child: statementPanel),
+                ],
+              ),
+            );
+          }),
         ],
       ),
     );
   }
 
   Widget _buildPurchaseOfProductForm() {
-    final rows = _productPurchaseRows;
-    final totalQty = rows.fold<int>(0, (sum, row) => sum + row.totalQty);
-    final totalAmount =
-        rows.fold<double>(0, (sum, row) => sum + row.totalAmount);
+    // 👈 1. Ensure we filter out nulls or broken rows that might crash the UI
+    final rows = _productPurchaseDetails; 
+
+    final totalQty = rows.fold<double>(0, (sum, row) => sum + row.qty);
+    final totalAmount = rows.fold<double>(0, (sum, row) => sum + row.amount);
 
     return Container(
       width: double.infinity,
@@ -4520,7 +4518,7 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'FROM DATE',
                   value: _formatDate(_purchaseOfProductFromDate),
@@ -4528,7 +4526,7 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'TO DATE',
                   value: _formatDate(_purchaseOfProductToDate),
@@ -4536,62 +4534,65 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedPurchaseOfProductCompany,
                   decoration: const InputDecoration(
                     labelText: 'Company',
                     border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   ),
                   items: ['All Companies', ..._stockCompanyNames]
-                      .map((name) =>
-                          DropdownMenuItem(value: name, child: Text(name)))
+                      .map((name) => DropdownMenuItem(value: name, child: Text(name)))
                       .toList(),
                   onChanged: (value) {
-                    if (value == null) {
-                      return;
-                    }
-                    setState(() {
-                      _selectedPurchaseOfProductCompany = value;
-                    });
+                    if (value == null) return;
+                    setState(() => _selectedPurchaseOfProductCompany = value);
+                    _loadPurchaseOfProductData();
                   },
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedPurchaseOfProductAccount,
                   decoration: const InputDecoration(
                     labelText: 'Account (Supplier)',
                     border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   ),
                   items: ['All Accounts', ..._purchaseOfProductAccountNames]
-                      .map((name) =>
-                          DropdownMenuItem(value: name, child: Text(name)))
+                      .map((name) => DropdownMenuItem(value: name, child: Text(name)))
                       .toList(),
                   onChanged: (value) {
-                    if (value == null) {
-                      return;
-                    }
-                    setState(() {
-                      _selectedPurchaseOfProductAccount = value;
-                    });
+                    if (value == null) return;
+                    setState(() => _selectedPurchaseOfProductAccount = value);
+                    _loadPurchaseOfProductData();
                   },
                 ),
               ),
             ],
           ),
           const SizedBox(height: 18),
-          Row(
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
             children: [
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: _loadPurchaseOfProductData,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                  icon: const Icon(Icons.search, size: 18),
+                  label: const Text('Filter'),
+                ),
+              ),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -4599,15 +4600,12 @@ class _ReportsPageState extends State<ReportsPage> {
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xff7c6fee),
                     foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                   ),
                   icon: const Icon(Icons.print, size: 18),
                   label: const Text('Print Preview'),
                 ),
               ),
-              const SizedBox(width: 12),
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
@@ -4615,9 +4613,7 @@ class _ReportsPageState extends State<ReportsPage> {
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xff1f9d55),
                     foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                   ),
                   icon: const Icon(Icons.grid_on, size: 18),
                   label: const Text('Export Excel'),
@@ -4629,37 +4625,35 @@ class _ReportsPageState extends State<ReportsPage> {
           Container(
             width: double.infinity,
             decoration: BoxDecoration(
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(8),
-                topRight: Radius.circular(8),
-              ),
+              borderRadius: const BorderRadius.only(topLeft: Radius.circular(8), topRight: Radius.circular(8)),
               border: Border.all(color: const Color(0xffdfe3ea)),
               color: const Color(0xfff0f3f7),
             ),
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: DataTable(
-                headingRowColor: WidgetStateColor.resolveWith(
-                  (states) => const Color(0xffedf0f2),
-                ),
+                headingRowColor: WidgetStateColor.resolveWith((states) => const Color(0xffedf0f2)),
                 columnSpacing: 20,
                 horizontalMargin: 10,
                 columns: const [
+                  DataColumn(label: Text('Date')),
+                  DataColumn(label: Text('Invoice No')),
                   DataColumn(label: Text('Product')),
                   DataColumn(label: Text('Company')),
-                  DataColumn(label: Text('Price/Unit')),
-                  DataColumn(label: Text('Total Qty')),
-                  DataColumn(label: Text('Total Amount')),
+                  DataColumn(label: Text('Store')),
+                  DataColumn(label: Text('Account')),
+                  DataColumn(label: Text('Qty')),
+                  DataColumn(label: Text('Rate')),
+                  DataColumn(label: Text('Amount')),
                 ],
                 rows: rows.isEmpty
                     ? const [
                         DataRow(
                           cells: [
                             DataCell(Text('No purchases in selected range')),
-                            DataCell(Text('')),
-                            DataCell(Text('0.00')),
-                            DataCell(Text('0')),
-                            DataCell(Text('0.00')),
+                            DataCell(Text('')), DataCell(Text('')), DataCell(Text('')),
+                            DataCell(Text('')), DataCell(Text('')), DataCell(Text('0')),
+                            DataCell(Text('0.00')), DataCell(Text('0.00')),
                           ],
                         ),
                       ]
@@ -4667,37 +4661,27 @@ class _ReportsPageState extends State<ReportsPage> {
                         ...rows.map(
                           (row) => DataRow(
                             cells: [
-                              DataCell(Text(row.productName)),
+                              DataCell(Text(_formatDate(row.date))),
+                              DataCell(Text(row.invoiceNo)),
+                              DataCell(Text(row.isReturn ? '${row.productName} (Return)' : row.productName)),
                               DataCell(Text(row.company)),
-                              DataCell(
-                                  Text(row.pricePerUnit.toStringAsFixed(2))),
-                              DataCell(Text(row.totalQty.toString())),
-                              DataCell(
-                                  Text(row.totalAmount.toStringAsFixed(2))),
+                              DataCell(Text(row.storeName)),
+                              DataCell(Text(row.accountName)),
+                              DataCell(Text(row.qty.toStringAsFixed(row.qty == row.qty.roundToDouble() ? 0 : 2))),
+                              DataCell(Text(row.rate.toStringAsFixed(2))),
+                              DataCell(Text(row.amount.toStringAsFixed(2))),
                             ],
                           ),
                         ),
                         DataRow(
-                          color:
-                              WidgetStateProperty.all(const Color(0xffe2e8f0)),
+                          color: WidgetStateProperty.all(const Color(0xffe2e8f0)),
                           cells: [
-                            const DataCell(
-                              Text('Grand Total',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.w700)),
-                            ),
+                            const DataCell(Text('Grand Total', style: TextStyle(fontWeight: FontWeight.w700))),
+                            const DataCell(Text('')), const DataCell(Text('')), const DataCell(Text('')),
+                            const DataCell(Text('')), const DataCell(Text('')),
+                            DataCell(Text(totalQty.toStringAsFixed(totalQty == totalQty.roundToDouble() ? 0 : 2), style: const TextStyle(fontWeight: FontWeight.w700))),
                             const DataCell(Text('')),
-                            const DataCell(Text('')),
-                            DataCell(
-                              Text(totalQty.toString(),
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w700)),
-                            ),
-                            DataCell(
-                              Text(totalAmount.toStringAsFixed(2),
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w700)),
-                            ),
+                            DataCell(Text(totalAmount.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w700))),
                           ],
                         ),
                       ],
@@ -4712,14 +4696,8 @@ class _ReportsPageState extends State<ReportsPage> {
   Widget _buildSaleLedgerForm() {
     final lineItems = _saleLedgerLineItems;
     final totalQty = lineItems.fold<int>(0, (sum, line) => sum + line.qty);
-    final totalBonus =
-        lineItems.fold<double>(0, (sum, line) => sum + line.bonus);
-    final totalAmount =
-        lineItems.fold<double>(0, (sum, line) => sum + line.amount);
-    final totalDiscount =
-        lineItems.fold<double>(0, (sum, line) => sum + line.discount);
-    final totalNetAmount =
-        lineItems.fold<double>(0, (sum, line) => sum + line.netAmount);
+    final totalAmount = lineItems.fold<double>(0, (sum, line) => sum + line.amount);
+
     final accountNames = _accountsRaw
         .map((account) => (account['accountName'] ?? '').toString().trim())
         .where((name) => name.isNotEmpty)
@@ -4750,7 +4728,7 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'FROM DATE',
                   value: _formatDate(_saleLedgerFromDate),
@@ -4758,7 +4736,7 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'TO DATE',
                   value: _formatDate(_saleLedgerToDate),
@@ -4766,8 +4744,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedSaleLedgerCompany,
                   decoration: const InputDecoration(
                     labelText: 'Company',
@@ -4782,13 +4761,29 @@ class _ReportsPageState extends State<ReportsPage> {
                           DropdownMenuItem(value: name, child: Text(name)))
                       .toList(),
                   onChanged: (value) {
-                    if (value == null) {
-                      return;
-                    }
+                    if (value == null) return;
                     setState(() {
                       _selectedSaleLedgerCompany = value;
                     });
                   },
+                ),
+              ),
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await _loadSaleOfProductData();
+                    if (mounted) setState(() {});
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
                 ),
               ),
               SizedBox(
@@ -4809,19 +4804,18 @@ class _ReportsPageState extends State<ReportsPage> {
             ],
           ),
           const SizedBox(height: 18),
-          SizedBox(
-            height: 420,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 260,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      border: Border.all(color: const Color(0xffdfe3ea)),
+          LayoutBuilder(builder: (context, constraints) {
+            final stacked = constraints.maxWidth < 700;
+            final accountPanel = SizedBox(
+                  width: stacked ? double.infinity : 260,
+                  height: stacked ? 240 : null,
+                  child: Material(
+                    color: Colors.white,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
+                      side: const BorderSide(color: Color(0xffdfe3ea)),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -4845,20 +4839,16 @@ class _ReportsPageState extends State<ReportsPage> {
                                     final name = accountNames[index];
                                     final isSelected =
                                         name == _selectedSaleLedgerAccount;
-                                    return Container(
-                                      color: isSelected
-                                          ? const Color(0xffdbeafe)
-                                          : null,
-                                      child: ListTile(
-                                        dense: true,
-                                        title: Text(name),
-                                        selected: isSelected,
-                                        onTap: () {
-                                          setState(() {
-                                            _selectedSaleLedgerAccount = name;
-                                          });
-                                        },
-                                      ),
+                                    return ListTile(
+                                      dense: true,
+                                      title: Text(name),
+                                      selected: isSelected,
+                                      selectedTileColor: const Color(0xffdbeafe),
+                                      onTap: () {
+                                        setState(() {
+                                          _selectedSaleLedgerAccount = name;
+                                        });
+                                      },
                                     );
                                   },
                                 ),
@@ -4866,10 +4856,8 @@ class _ReportsPageState extends State<ReportsPage> {
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Container(
+                );
+            final tablePanel = Container(
                     decoration: BoxDecoration(
                       color: Colors.white,
                       border: Border.all(color: const Color(0xffdfe3ea)),
@@ -4884,22 +4872,23 @@ class _ReportsPageState extends State<ReportsPage> {
                         columnSpacing: 20,
                         horizontalMargin: 10,
                         columns: const [
+                          DataColumn(label: Text('Date')),
+                          DataColumn(label: Text('Invoice No')),
+                          DataColumn(label: Text('Store')),
                           DataColumn(label: Text('Product')),
                           DataColumn(label: Text('Qty')),
-                          DataColumn(label: Text('Bonus')),
+                          DataColumn(label: Text('SPrice')),
                           DataColumn(label: Text('Amount')),
-                          DataColumn(label: Text('Discount')),
-                          DataColumn(label: Text('Net Amount')),
                         ],
                         rows: lineItems.isEmpty
                             ? const [
                                 DataRow(
                                   cells: [
-                                    DataCell(
-                                        Text('No sales in selected range')),
+                                    DataCell(Text('No sales in selected range')),
+                                    DataCell(Text('')),
+                                    DataCell(Text('')),
+                                    DataCell(Text('')),
                                     DataCell(Text('0')),
-                                    DataCell(Text('0.00')),
-                                    DataCell(Text('0.00')),
                                     DataCell(Text('0.00')),
                                     DataCell(Text('0.00')),
                                   ],
@@ -4909,16 +4898,36 @@ class _ReportsPageState extends State<ReportsPage> {
                                 ...lineItems.map(
                                   (line) => DataRow(
                                     cells: [
-                                      DataCell(Text(line.productName)),
-                                      DataCell(Text(line.qty.toString())),
-                                      DataCell(
-                                          Text(line.bonus.toStringAsFixed(2))),
-                                      DataCell(
-                                          Text(line.amount.toStringAsFixed(2))),
+                                      DataCell(Text(_formatDate(line.date))),
+                                      DataCell(Text(line.invoiceNo)),
+                                      DataCell(Text(line.storeName)),
                                       DataCell(Text(
-                                          line.discount.toStringAsFixed(2))),
+                                        line.qty < 0
+                                            ? '${line.productName} (Return)'
+                                            : line.productName,
+                                        style: TextStyle(
+                                          color: line.qty < 0
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
                                       DataCell(Text(
-                                          line.netAmount.toStringAsFixed(2))),
+                                        line.qty.toString(),
+                                        style: TextStyle(
+                                          color: line.qty < 0
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
+                                      DataCell(Text(line.rate.toStringAsFixed(2))),
+                                      DataCell(Text(
+                                        line.amount.toStringAsFixed(2),
+                                        style: TextStyle(
+                                          color: line.amount < 0
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
                                     ],
                                   ),
                                 ),
@@ -4931,28 +4940,19 @@ class _ReportsPageState extends State<ReportsPage> {
                                           style: TextStyle(
                                               fontWeight: FontWeight.w700)),
                                     ),
+                                    const DataCell(Text('')),
+                                    const DataCell(Text('')),
+                                    const DataCell(Text('')),
                                     DataCell(
-                                      Text(totalQty.toString(),
-                                          style: const TextStyle(
-                                              fontWeight: FontWeight.w700)),
+                                      Text(
+                                        totalQty.toString(),
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.w700),
+                                      ),
                                     ),
-                                    DataCell(
-                                      Text(totalBonus.toStringAsFixed(2),
-                                          style: const TextStyle(
-                                              fontWeight: FontWeight.w700)),
-                                    ),
+                                    const DataCell(Text('')),
                                     DataCell(
                                       Text(totalAmount.toStringAsFixed(2),
-                                          style: const TextStyle(
-                                              fontWeight: FontWeight.w700)),
-                                    ),
-                                    DataCell(
-                                      Text(totalDiscount.toStringAsFixed(2),
-                                          style: const TextStyle(
-                                              fontWeight: FontWeight.w700)),
-                                    ),
-                                    DataCell(
-                                      Text(totalNetAmount.toStringAsFixed(2),
                                           style: const TextStyle(
                                               fontWeight: FontWeight.w700)),
                                     ),
@@ -4961,21 +4961,38 @@ class _ReportsPageState extends State<ReportsPage> {
                               ],
                       ),
                     ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+                  );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  accountPanel,
+                  const SizedBox(height: 16),
+                  tablePanel,
+                ],
+              );
+            }
+            return SizedBox(
+              height: 500,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  accountPanel,
+                  const SizedBox(width: 16),
+                  Expanded(child: tablePanel),
+                ],
+              ),
+            );
+          }),
         ],
       ),
     );
   }
 
   Widget _buildPurchaseLedgerForm() {
-    final lineItems = _purchaseLedgerLineItems;
-    final totalQty = lineItems.fold<int>(0, (sum, line) => sum + line.qty);
-    final totalAmount =
-        lineItems.fold<double>(0, (sum, line) => sum + line.amount);
+    final rows = _purchaseLedgerRows;
+    final totalQty = rows.fold<double>(0, (sum, row) => sum + row.qty);
+    final totalAmount = rows.fold<double>(0, (sum, row) => sum + row.amount);
     final accountNames = _accountsRaw
         .map((account) => (account['accountName'] ?? '').toString().trim())
         .where((name) => name.isNotEmpty)
@@ -5006,7 +5023,7 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'FROM DATE',
                   value: _formatDate(_purchaseLedgerFromDate),
@@ -5014,7 +5031,7 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'TO DATE',
                   value: _formatDate(_purchaseLedgerToDate),
@@ -5022,8 +5039,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedPurchaseLedgerCompany,
                   decoration: const InputDecoration(
                     labelText: 'Company',
@@ -5050,6 +5068,21 @@ class _ReportsPageState extends State<ReportsPage> {
               SizedBox(
                 height: 44,
                 child: ElevatedButton.icon(
+                  onPressed: _loadPurchaseLedgerData,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.search, size: 18),
+                  label: const Text('Filter'),
+                ),
+              ),
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
                   onPressed: _openPurchaseLedgerPrintPreview,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xff7c6fee),
@@ -5065,19 +5098,18 @@ class _ReportsPageState extends State<ReportsPage> {
             ],
           ),
           const SizedBox(height: 18),
-          SizedBox(
-            height: 420,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 260,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      border: Border.all(color: const Color(0xffdfe3ea)),
+          LayoutBuilder(builder: (context, constraints) {
+            final stacked = constraints.maxWidth < 700;
+            final accountPanel = SizedBox(
+                  width: stacked ? double.infinity : 260,
+                  height: stacked ? 240 : null,
+                  child: Material( // 👈 FIXED: Replaced Container with Material
+                    color: Colors.white,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
+                      side: const BorderSide(color: Color(0xffdfe3ea)),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -5095,27 +5127,24 @@ class _ReportsPageState extends State<ReportsPage> {
                         Expanded(
                           child: accountNames.isEmpty
                               ? const Center(child: Text('No accounts found'))
-                              : ListView.builder(
+                              : ListView.builder( // 👈 FIXED: No longer needs Material wrapper
                                   itemCount: accountNames.length,
                                   itemBuilder: (context, index) {
                                     final name = accountNames[index];
                                     final isSelected =
                                         name == _selectedPurchaseLedgerAccount;
-                                    return Container(
-                                      color: isSelected
-                                          ? const Color(0xffdbeafe)
-                                          : null,
-                                      child: ListTile(
-                                        dense: true,
-                                        title: Text(name),
-                                        selected: isSelected,
-                                        onTap: () {
-                                          setState(() {
-                                            _selectedPurchaseLedgerAccount =
-                                                name;
-                                          });
-                                        },
-                                      ),
+                                    return ListTile(
+                                      dense: true,
+                                      title: Text(name),
+                                      selected: isSelected,
+                                      selectedTileColor: const Color(0xffdbeafe),
+                                      onTap: () {
+                                        setState(() {
+                                          _selectedPurchaseLedgerAccount =
+                                              name;
+                                        });
+                                        _loadPurchaseLedgerData();
+                                      },
                                     );
                                   },
                                 ),
@@ -5123,10 +5152,8 @@ class _ReportsPageState extends State<ReportsPage> {
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Container(
+                );
+            final tablePanel = Container(
                     decoration: BoxDecoration(
                       color: Colors.white,
                       border: Border.all(color: const Color(0xffdfe3ea)),
@@ -5141,17 +5168,23 @@ class _ReportsPageState extends State<ReportsPage> {
                         columnSpacing: 20,
                         horizontalMargin: 10,
                         columns: const [
+                          DataColumn(label: Text('Date')),
+                          DataColumn(label: Text('Invoice No')),
+                          DataColumn(label: Text('Store')),
                           DataColumn(label: Text('Product')),
                           DataColumn(label: Text('Qty')),
-                          DataColumn(label: Text('Rate')),
+                          DataColumn(label: Text('PPrice')),
                           DataColumn(label: Text('Amount')),
                         ],
-                        rows: lineItems.isEmpty
+                        rows: rows.isEmpty
                             ? const [
                                 DataRow(
                                   cells: [
                                     DataCell(
                                         Text('No purchases in selected range')),
+                                    DataCell(Text('')),
+                                    DataCell(Text('')),
+                                    DataCell(Text('')),
                                     DataCell(Text('0')),
                                     DataCell(Text('0.00')),
                                     DataCell(Text('0.00')),
@@ -5159,15 +5192,43 @@ class _ReportsPageState extends State<ReportsPage> {
                                 ),
                               ]
                             : [
-                                ...lineItems.map(
-                                  (line) => DataRow(
+                                ...rows.map(
+                                  (row) => DataRow(
                                     cells: [
-                                      DataCell(Text(line.productName)),
-                                      DataCell(Text(line.qty.toString())),
+                                      DataCell(Text(_formatDate(row.date))),
+                                      DataCell(Text(row.invoiceNo)),
+                                      DataCell(Text(row.storeName)),
+                                      DataCell(Text(
+                                        row.isReturn
+                                            ? '${row.productName} (Return)'
+                                            : row.productName,
+                                        style: TextStyle(
+                                          color: row.isReturn
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
+                                      DataCell(Text(
+                                        row.qty.toStringAsFixed(
+                                            row.qty == row.qty.roundToDouble()
+                                                ? 0
+                                                : 2),
+                                        style: TextStyle(
+                                          color: row.qty < 0
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
                                       DataCell(
-                                          Text(line.rate.toStringAsFixed(2))),
-                                      DataCell(
-                                          Text(line.amount.toStringAsFixed(2))),
+                                          Text(row.rate.toStringAsFixed(2))),
+                                      DataCell(Text(
+                                        row.amount.toStringAsFixed(2),
+                                        style: TextStyle(
+                                          color: row.amount < 0
+                                              ? const Color(0xffdc2626)
+                                              : null,
+                                        ),
+                                      )),
                                     ],
                                   ),
                                 ),
@@ -5180,10 +5241,19 @@ class _ReportsPageState extends State<ReportsPage> {
                                           style: TextStyle(
                                               fontWeight: FontWeight.w700)),
                                     ),
+                                    const DataCell(Text('')),
+                                    const DataCell(Text('')),
+                                    const DataCell(Text('')),
                                     DataCell(
-                                      Text(totalQty.toString(),
-                                          style: const TextStyle(
-                                              fontWeight: FontWeight.w700)),
+                                      Text(
+                                        totalQty.toStringAsFixed(
+                                            totalQty ==
+                                                    totalQty.roundToDouble()
+                                                ? 0
+                                                : 2),
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.w700),
+                                      ),
                                     ),
                                     const DataCell(Text('')),
                                     DataCell(
@@ -5196,11 +5266,29 @@ class _ReportsPageState extends State<ReportsPage> {
                               ],
                       ),
                     ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+                  );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  accountPanel,
+                  const SizedBox(height: 16),
+                  tablePanel,
+                ],
+              );
+            }
+            return SizedBox(
+              height: 500,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  accountPanel,
+                  const SizedBox(width: 16),
+                  Expanded(child: tablePanel),
+                ],
+              ),
+            );
+          }),
         ],
       ),
     );
@@ -5242,7 +5330,7 @@ class _ReportsPageState extends State<ReportsPage> {
             runSpacing: 12,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'FROM DATE',
                   value: _formatDate(_profitReportFromDate),
@@ -5250,7 +5338,7 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'TO DATE',
                   value: _formatDate(_profitReportToDate),
@@ -5258,8 +5346,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 ),
               ),
               SizedBox(
-                width: 260,
+                width: _fw(260),
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: _selectedProfitReportCompany,
                   decoration: const InputDecoration(
                     labelText: 'Company',
@@ -5281,6 +5370,24 @@ class _ReportsPageState extends State<ReportsPage> {
                       _selectedProfitReportCompany = value;
                     });
                   },
+                ),
+              ),
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await _loadSaleOfProductData();
+                    if (mounted) setState(() {});
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
                 ),
               ),
               SizedBox(
@@ -5494,11 +5601,48 @@ class _ReportsPageState extends State<ReportsPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               SizedBox(
-                width: 220,
+                width: _fw(220),
                 child: _buildDateField(
                   label: 'CURRENT DATE',
                   value: _formatDate(report.date),
-                  onTap: () {},
+                  onTap: () async {
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: _cashBookDate,
+                      firstDate: DateTime(2000),
+                      lastDate: DateTime(2100),
+                    );
+                    if (picked != null) {
+                      setState(() {
+                        _cashBookDate = picked;
+                      });
+                      // 👇 Reload data when date changes
+                      await _loadCashBookData();
+                      await _loadSaleOfProductData();
+                      await _loadPurchaseOfProductData();
+                    }
+                  },
+                ),
+              ),
+
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await _loadSaleOfProductData();
+                    await _loadPurchaseOfProductData();
+                    await _loadCashBookData();
+                    if (mounted) setState(() {});
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
                 ),
               ),
               SizedBox(
@@ -5729,50 +5873,78 @@ class _ReportsPageState extends State<ReportsPage> {
             ),
           ),
           const SizedBox(height: 18),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: _buildDateField(
-                  label: 'FROM DATE',
-                  value: _formatDate(_dayBookFromDate),
-                  onTap: () => _pickDate(isFromDate: true),
-                ),
-              ),
-              const SizedBox(width: 18),
-              Expanded(
-                child: _buildDateField(
-                  label: 'TO DATE',
-                  value: _formatDate(_dayBookToDate),
-                  onTap: () => _pickDate(isFromDate: false),
-                ),
-              ),
-              const SizedBox(width: 18),
-              Expanded(
-                child: _buildSelectField(
-                  label: 'ACCOUNT',
-                  value: _selectedDayBookAccount,
-                  items: _dayBookAccountOptions,
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() {
-                        _selectedDayBookAccount = value;
-                      });
-                    }
-                  },
-                ),
-              ),
-            ],
-          ),
+          LayoutBuilder(builder: (context, constraints) {
+            final fromField = _buildDateField(
+              label: 'FROM DATE',
+              value: _formatDate(_dayBookFromDate),
+              onTap: () => _pickDate(isFromDate: true),
+            );
+            final toField = _buildDateField(
+              label: 'TO DATE',
+              value: _formatDate(_dayBookToDate),
+              onTap: () => _pickDate(isFromDate: false),
+            );
+            final accountField = _buildSelectField(
+              label: 'ACCOUNT',
+              value: _selectedDayBookAccount,
+              items: _dayBookAccountOptions,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() {
+                    _selectedDayBookAccount = value;
+                  });
+                }
+              },
+            );
+            if (constraints.maxWidth < 640) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  fromField,
+                  const SizedBox(height: 12),
+                  toField,
+                  const SizedBox(height: 12),
+                  accountField,
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(child: fromField),
+                const SizedBox(width: 18),
+                Expanded(child: toField),
+                const SizedBox(width: 18),
+                Expanded(child: accountField),
+              ],
+            );
+          }),
           const SizedBox(height: 20),
-          Row(
-            children: [
+          LayoutBuilder(builder: (context, constraints) {
+            final toggles = [
               _buildEntryTypeToggle('SALE', 'sale'),
-              const SizedBox(width: 22),
               _buildEntryTypeToggle('PURCHASE', 'purchase'),
-              const SizedBox(width: 22),
               _buildEntryTypeToggle('VOUCHERS', 'vouchers'),
-              const Spacer(),
+            ];
+            final actions = [
+              SizedBox(
+                height: 48,
+                child: ElevatedButton.icon(
+                  onPressed: () {
+                    _loadDayBookData();
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff7c6fee),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Filter'),
+                ),
+              ),
+              const SizedBox(width: 12),
               SizedBox(
                 width: 70,
                 height: 52,
@@ -5790,8 +5962,29 @@ class _ReportsPageState extends State<ReportsPage> {
                   ),
                 ),
               ),
-            ],
-          ),
+            ];
+            if (constraints.maxWidth < 560) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(spacing: 22, runSpacing: 10, children: toggles),
+                  const SizedBox(height: 14),
+                  Row(children: actions),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                toggles[0],
+                const SizedBox(width: 22),
+                toggles[1],
+                const SizedBox(width: 22),
+                toggles[2],
+                const Spacer(),
+                ...actions,
+              ],
+            );
+          }),
           const SizedBox(height: 18),
           Container(
             width: double.infinity,
@@ -6050,6 +6243,7 @@ class _ReportsPageState extends State<ReportsPage> {
                   value: item,
                   child: Text(
                     item,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: item == 'Select Item...'
                           ? const Color(0xff7b8799)
@@ -6076,22 +6270,22 @@ class _ReportsPageState extends State<ReportsPage> {
         });
       },
       child: Row(
-        children: [
-          Container(
-            width: 18,
-            height: 18,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: isSelected
-                    ? const Color(0xff2d3d57)
-                    : const Color(0xff7d8596),
-                width: 2,
-              ),
-              color: isSelected ? const Color(0xff2d3d57) : Colors.transparent,
-            ),
-          ),
-          const SizedBox(width: 8),
+  children: [
+    Container( // ✅ Removed the [] here
+      width: 18,
+      height: 18,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: isSelected
+              ? const Color(0xff2d3d57)
+              : const Color(0xff7d8596),
+          width: 2,
+        ), // ✅ Moved the comma and closing parenthesis here
+        color: isSelected ? const Color(0xff2d3d57) : Colors.transparent,
+      ),
+    ),
+    const SizedBox(width: 8),
           Text(
             label,
             style: TextStyle(
@@ -6123,6 +6317,656 @@ class _ReportsPageState extends State<ReportsPage> {
     final day = date.day.toString().padLeft(2, '0');
     return '${date.year.toString()}-$month-$day';
   }
+
+  // 👇 THESE 4 METHODS WERE MOVED HERE FROM THE BOTTOM OF THE FILE
+ Widget _buildProfitAndLossForm() {
+    // Extract numbers safely
+    final grossSales = _toDouble(_plData['grossSales']);
+    final salesReturns = _toDouble(_plData['salesReturns']);
+    final netSalesRevenue = _toDouble(_plData['netSalesRevenue']);
+    
+    final beginningInventory = _toDouble(_plData['beginningInventory']);
+    final purchases = _toDouble(_plData['purchases']);
+    final freightIn = _toDouble(_plData['freightIn']);
+    final costOfGoodsAvailable = _toDouble(_plData['costOfGoodsAvailable']);
+    final endingInventory = _toDouble(_plData['endingInventory']);
+    final totalCogs = _toDouble(_plData['totalCogs']);
+    
+    final grossProfit = _toDouble(_plData['grossProfit']);
+    
+    final expenses = (_plData['expenses'] as List? ?? []);
+    final totalOpex = _toDouble(_plData['totalOpex']);
+    final operatingProfit = _toDouble(_plData['operatingProfit']);
+    
+    final otherIncome = _toDouble(_plData['otherIncome']);
+    final interestExpense = _toDouble(_plData['interestExpense']);
+    final netProfitBeforeTax = _toDouble(_plData['netProfitBeforeTax']);
+    final incomeTax = _toDouble(_plData['incomeTax']);
+    final netProfitAfterTax = _toDouble(_plData['netProfitAfterTax']);
+
+    // Helper to build standard rows
+    Widget row(String label, double amount, {bool isTotal = false, bool isNegative = false, bool isHeader = false}) {
+      final valStr = amount == 0 && !isTotal ? '-' : amount.toStringAsFixed(2);
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        color: isHeader ? const Color(0xfff1f5f9) : Colors.transparent,
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontWeight: isTotal ? FontWeight.bold : (isHeader ? FontWeight.w700 : FontWeight.normal),
+                  color: isHeader ? const Color(0xff1e293b) : const Color(0xff475569),
+                ),
+              ),
+            ),
+            Text(
+              isNegative ? '($valStr)' : valStr, // Show in brackets if negative
+              style: TextStyle(
+                fontWeight: isTotal ? FontWeight.bold : FontWeight.w500,
+                color: isNegative ? const Color(0xffdc2626) : const Color(0xff1e293b),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      decoration: BoxDecoration(
+        color: const Color(0xfff5f5f6),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xffdfe3ea)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [// 👇 UPDATED HEADER WITH PRINT BUTTON
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              const Text('Profit & Loss Statement', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, color: Color(0xff2d3d57))),
+              ElevatedButton.icon(
+                onPressed: () => _printProfitAndLoss(),
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xff2563eb), foregroundColor: Colors.white),
+                icon: const Icon(Icons.print, size: 18),
+                label: const Text('Print P&L'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 16,
+            runSpacing: 12,
+            children: [
+              SizedBox(width: _fw(220), child: _buildDateField(label: 'FROM DATE', value: _formatDate(_plFromDate), onTap: () async {
+                final picked = await showDatePicker(context: context, initialDate: _plFromDate, firstDate: DateTime(2000), lastDate: DateTime(2100));
+                if (picked != null) { setState(() => _plFromDate = picked); _loadProfitAndLossData(); }
+              })),
+              SizedBox(width: _fw(220), child: _buildDateField(label: 'TO DATE', value: _formatDate(_plToDate), onTap: () async {
+                final picked = await showDatePicker(context: context, initialDate: _plToDate, firstDate: DateTime(2000), lastDate: DateTime(2100));
+                if (picked != null) { setState(() => _plToDate = picked); _loadProfitAndLossData(); }
+              })),
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: _loadProfitAndLossData,
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xff7c6fee), foregroundColor: Colors.white),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Refresh'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 24),
+
+          // MAIN PROFIT & LOSS TABLE
+          Container(
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xffdfe3ea)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // 1. REVENUE
+                row('Gross Sales Revenue', grossSales, isHeader: true),
+                row('Less: Sales Returns & Discounts', salesReturns, isNegative: true),
+                row('NET SALES REVENUE', netSalesRevenue, isTotal: true),
+                const Divider(height: 1),
+
+                // 2. COGS
+                row('Cost of Goods Sold (COGS)', 0, isHeader: true),
+                row('Beginning Inventory', beginningInventory),
+                row('Add: Purchases', purchases),
+                row('Add: Freight / Transport Costs', freightIn),
+                row('Cost of Goods Available for Sale', costOfGoodsAvailable, isTotal: true),
+                row('Less: Ending Inventory', endingInventory, isNegative: true),
+                row('TOTAL COST OF GOODS SOLD (COGS)', totalCogs, isTotal: true, isNegative: true),
+                const Divider(height: 1),
+
+                // 3. GROSS PROFIT
+                row('GROSS PROFIT', grossProfit, isTotal: true),
+                const Divider(height: 1),
+
+                // 4. OPEX
+                row('Operating Expenses (OPEX)', 0, isHeader: true),
+                ...expenses.map((e) => row(e['name'] ?? '', _toDouble(e['amount']))),
+                row('TOTAL OPERATING EXPENSES', totalOpex, isTotal: true, isNegative: true),
+                const Divider(height: 1),
+
+                // 5. OPERATING PROFIT
+                row('OPERATING PROFIT / EBIT', operatingProfit, isTotal: true),
+                const Divider(height: 1),
+
+                // 6. OTHER INCOME & EXPENSES
+                row('Other Income & Expenses', 0, isHeader: true),
+                row('Add: Other Income', otherIncome),
+                row('Less: Bank Interest / Loan Charges', interestExpense, isNegative: true),
+                row('NET PROFIT BEFORE TAX', netProfitBeforeTax, isTotal: true),
+                row('Less: Income Tax Expense', incomeTax, isNegative: true),
+                const Divider(height: 1),
+
+                // 7. NET INCOME
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+                  color: netProfitAfterTax >= 0 ? const Color(0xffdcfce7) : const Color(0xfffee2e2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'NET PROFIT AFTER TAX (NET INCOME)',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: netProfitAfterTax >= 0 ? const Color(0xff15803d) : const Color(0xffdc2626),
+                          ),
+                        ),
+                      ),
+                      Text(
+                        netProfitAfterTax.toStringAsFixed(2),
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: netProfitAfterTax >= 0 ? const Color(0xff15803d) : const Color(0xffdc2626),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+ Widget _buildBalanceSheetForm() {
+    final assets = (_bsData['assets'] as List? ?? []);
+    final liabilities = (_bsData['liabilities'] as List? ?? []);
+    final equity = (_bsData['equity'] as List? ?? []);
+    
+    final totalAssets = _toDouble(_bsData['totalAssets']);
+    final totalLiabilities = _toDouble(_bsData['totalLiabilities']);
+    final totalEquity = _toDouble(_bsData['totalEquity']);
+
+    // Helper to build grouped lists
+    Widget buildSection(String title, List items, Color color, {bool isTotal = false, double total = 0}) {
+      if (items.isEmpty && !isTotal) return const SizedBox.shrink();
+      
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            color: color.withValues(alpha: 0.1),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(title, style: TextStyle(fontWeight: FontWeight.bold, color: color)),
+                if (isTotal) Text(total.toStringAsFixed(2), style: TextStyle(fontWeight: FontWeight.bold, color: color)),
+              ],
+            ),
+          ),
+          ...items.map((item) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(child: Text(item['name'] ?? '', style: const TextStyle(color: Color(0xff475569)))),
+                Text(_toDouble(item['amount']).toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w500)),
+              ],
+            ),
+          )),
+          const Divider(height: 1),
+        ],
+      );
+    }
+
+    // Filter lists by group
+    final currentAssets = assets.where((a) => a['group'] == 'Current Assets').toList();
+    final fixedAssets = assets.where((a) => a['group'] == 'Fixed Assets').toList();
+    final currentLiabilities = liabilities.where((a) => a['group'] == 'Current Liabilities').toList();
+    final longTermLiabilities = liabilities.where((a) => a['group'] == 'Long-Term Liabilities').toList();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      decoration: BoxDecoration(
+        color: const Color(0xfff5f5f6),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xffdfe3ea)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [ // 👇 UPDATED HEADER WITH PRINT BUTTON
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              const Text('Balance Sheet', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, color: Color(0xff2d3d57))),
+              ElevatedButton.icon(
+                onPressed: () => _printBalanceSheet(),
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xff2563eb), foregroundColor: Colors.white),
+                icon: const Icon(Icons.print, size: 18),
+                label: const Text('Print Sheet'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 16,
+            runSpacing: 12,
+            children: [
+              SizedBox(width: _fw(220), child: _buildDateField(label: 'AS OF DATE', value: _formatDate(_bsDate), onTap: () async {
+                final picked = await showDatePicker(context: context, initialDate: _bsDate, firstDate: DateTime(2000), lastDate: DateTime(2100));
+                if (picked != null) { setState(() => _bsDate = picked); _loadBalanceSheetData(); }
+              })),
+              SizedBox(
+                height: 44,
+                child: ElevatedButton.icon(
+                  onPressed: _loadBalanceSheetData,
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xff7c6fee), foregroundColor: Colors.white),
+                  icon: const Icon(Icons.filter_alt, size: 18),
+                  label: const Text('Refresh'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 24),
+
+          // TOP SUMMARY CARDS
+          LayoutBuilder(builder: (context, constraints) {
+            final cards = [
+              _buildSummaryCard('Total Assets', totalAssets, const Color(0xff2563eb)),
+              _buildSummaryCard('Total Liabilities', totalLiabilities, const Color(0xffdc2626)),
+              _buildSummaryCard('Total Equity', totalEquity, const Color(0xff15803d)),
+            ];
+            if (constraints.maxWidth < 600) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  cards[0],
+                  const SizedBox(height: 12),
+                  cards[1],
+                  const SizedBox(height: 12),
+                  cards[2],
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: cards[0]),
+                const SizedBox(width: 16),
+                Expanded(child: cards[1]),
+                const SizedBox(width: 16),
+                Expanded(child: cards[2]),
+              ],
+            );
+          }),
+          const SizedBox(height: 24),
+
+          // TWO COLUMN LAYOUT
+          LayoutBuilder(builder: (context, constraints) {
+            final stacked = constraints.maxWidth < 700;
+            final assetsPanel = Container(
+                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xffdfe3ea))),
+                  child: Column(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        color: const Color(0xff2563eb).withValues(alpha: 0.1),
+                        child: const Row(
+                          children: [Text('ASSETS', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xff2563eb)))],
+                        ),
+                      ),
+                      buildSection('Current Assets', currentAssets, const Color(0xff2563eb)),
+                      buildSection('Fixed / Non-Current Assets', fixedAssets, const Color(0xff2563eb)),
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('TOTAL ASSETS', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                            Text(totalAssets.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+            final liabilitiesPanel = Container(
+                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xffdfe3ea))),
+                  child: Column(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        color: const Color(0xffdc2626).withValues(alpha: 0.1),
+                        child: const Row(
+                          children: [Text('LIABILITIES & OWNER\'S EQUITY', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xffdc2626)))],
+                        ),
+                      ),
+                      buildSection('Current Liabilities', currentLiabilities, const Color(0xffdc2626)),
+                      buildSection('Long-Term Liabilities', longTermLiabilities, const Color(0xffdc2626)),
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('TOTAL LIABILITIES', style: TextStyle(fontWeight: FontWeight.w700)),
+                            Text(totalLiabilities.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      buildSection('Owner\'s Equity', equity, const Color(0xff15803d)),
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Expanded(child: Text('TOTAL LIABILITIES & EQUITY', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16))),
+                            Text((totalLiabilities + totalEquity).toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  assetsPanel,
+                  const SizedBox(height: 16),
+                  liabilitiesPanel,
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: assetsPanel),
+                const SizedBox(width: 16),
+                Expanded(child: liabilitiesPanel),
+              ],
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+
+  Widget _buildSummaryCard(String title, double amount, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(color: Colors.white70, fontSize: 14, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 12),
+          Text(amount.toStringAsFixed(2), style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBalanceSheetTable(String title, List data, double total, Color color) {
+    return Container(
+      decoration: BoxDecoration(border: Border.all(color: const Color(0xffdfe3ea)), borderRadius: BorderRadius.circular(8), color: Colors.white),
+      child: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            color: color.withValues(alpha: 0.1),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(title, style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 16)),
+                Text(total.toStringAsFixed(2), style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 16)),
+              ],
+            ),
+          ),
+          ...data.map((item) => ListTile(
+            dense: true,
+            title: Text(item['name'] ?? ''),
+            trailing: Text(_toDouble(item['amount']).toStringAsFixed(2)),
+          )),
+          if (data.isEmpty)
+            const Padding(padding: EdgeInsets.all(12), child: Text('No data', style: TextStyle(color: Colors.grey))),
+        ],
+      ),
+    );
+  }
+  // ============================================================================
+  // PRINT PROFIT & LOSS
+  // ============================================================================
+  Future<void> _printProfitAndLoss() async {
+    final doc = pw.Document();
+    final title = 'Profit & Loss Statement (${_formatDate(_plFromDate)} to ${_formatDate(_plToDate)})';
+
+    // Extract numbers safely
+    final grossSales = _toDouble(_plData['grossSales']);
+    final salesReturns = _toDouble(_plData['salesReturns']);
+    final netSalesRevenue = _toDouble(_plData['netSalesRevenue']);
+    final beginningInventory = _toDouble(_plData['beginningInventory']);
+    final purchases = _toDouble(_plData['purchases']);
+    final freightIn = _toDouble(_plData['freightIn']);
+    final costOfGoodsAvailable = _toDouble(_plData['costOfGoodsAvailable']);
+    final endingInventory = _toDouble(_plData['endingInventory']);
+    final totalCogs = _toDouble(_plData['totalCogs']);
+    final grossProfit = _toDouble(_plData['grossProfit']);
+    final totalOpex = _toDouble(_plData['totalOpex']);
+    final operatingProfit = _toDouble(_plData['operatingProfit']);
+    final otherIncome = _toDouble(_plData['otherIncome']);
+    final interestExpense = _toDouble(_plData['interestExpense']);
+    final netProfitBeforeTax = _toDouble(_plData['netProfitBeforeTax']);
+    final incomeTax = _toDouble(_plData['incomeTax']);
+    final netProfitAfterTax = _toDouble(_plData['netProfitAfterTax']);
+    final expenses = (_plData['expenses'] as List? ?? []);
+
+    // Helper to build PDF rows
+    pw.Widget pdfRow(String label, double amount, {bool isTotal = false, bool isNegative = false}) {
+      final style = pw.TextStyle(
+        fontWeight: isTotal ? pw.FontWeight.bold : pw.FontWeight.normal,
+        fontSize: isTotal ? 11 : 10,
+        color: isNegative ? PdfColors.red700 : PdfColors.black,
+      );
+      return pw.Container(
+        padding: const pw.EdgeInsets.symmetric(vertical: 4),
+        child: pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          children: [
+            pw.Text(label, style: style),
+            pw.Text(isNegative ? '(${amount.toStringAsFixed(2)})' : amount.toStringAsFixed(2), style: style),
+          ],
+        ),
+      );
+    }
+
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (context) => [
+          pw.Text(title, style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
+          pw.SizedBox(height: 16),
+          pw.Divider(),
+          pdfRow('Gross Sales Revenue', grossSales),
+          pdfRow('Less: Sales Returns & Discounts', salesReturns, isNegative: true),
+          pdfRow('NET SALES REVENUE', netSalesRevenue, isTotal: true),
+          pw.Divider(),
+          pdfRow('Beginning Inventory', beginningInventory),
+          pdfRow('Add: Purchases', purchases),
+          pdfRow('Add: Freight / Transport Costs', freightIn),
+          pdfRow('Cost of Goods Available for Sale', costOfGoodsAvailable, isTotal: true),
+          pdfRow('Less: Ending Inventory', endingInventory, isNegative: true),
+          pdfRow('TOTAL COST OF GOODS SOLD (COGS)', totalCogs, isTotal: true, isNegative: true),
+          pw.Divider(),
+          pdfRow('GROSS PROFIT', grossProfit, isTotal: true),
+          pw.Divider(),
+          pdfRow('Operating Expenses (OPEX)', 0, isTotal: true),
+          ...expenses.map((e) => pdfRow(e['name'] ?? '', _toDouble(e['amount']))),
+          pdfRow('TOTAL OPERATING EXPENSES', totalOpex, isTotal: true, isNegative: true),
+          pw.Divider(),
+          pdfRow('OPERATING PROFIT / EBIT', operatingProfit, isTotal: true),
+          pw.Divider(),
+          pdfRow('Add: Other Income', otherIncome),
+          pdfRow('Less: Bank Interest / Loan Charges', interestExpense, isNegative: true),
+          pdfRow('NET PROFIT BEFORE TAX', netProfitBeforeTax, isTotal: true),
+          pdfRow('Less: Income Tax Expense', incomeTax, isNegative: true),
+          pw.Divider(thickness: 2),
+          pw.Container(
+            color: netProfitAfterTax >= 0 ? PdfColors.green100 : PdfColors.red100,
+            padding: const pw.EdgeInsets.all(8),
+            child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Text('NET PROFIT AFTER TAX', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 14, color: netProfitAfterTax >= 0 ? PdfColors.green900 : PdfColors.red900)),
+                pw.Text(netProfitAfterTax.toStringAsFixed(2), style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 14, color: netProfitAfterTax >= 0 ? PdfColors.green900 : PdfColors.red900)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+
+    await Printing.layoutPdf(onLayout: (format) async => doc.save());
+  }
+
+  // ============================================================================
+  // PRINT BALANCE SHEET
+  // ============================================================================
+  Future<void> _printBalanceSheet() async {
+    final doc = pw.Document();
+    final title = 'Balance Sheet (As of ${_formatDate(_bsDate)})';
+
+    final totalAssets = _toDouble(_bsData['totalAssets']);
+    final totalLiabilities = _toDouble(_bsData['totalLiabilities']);
+    final totalEquity = _toDouble(_bsData['totalEquity']);
+    
+    final assets = (_bsData['assets'] as List? ?? []);
+    final liabilities = (_bsData['liabilities'] as List? ?? []);
+    final equity = (_bsData['equity'] as List? ?? []);
+
+    // Helper for section headers
+    pw.Widget sectionHeader(String title) => pw.Container(
+      padding: const pw.EdgeInsets.only(top: 3, bottom: 3, left: 8),
+      decoration: const pw.BoxDecoration(border: pw.Border(bottom: pw.BorderSide(color: PdfColors.grey400))),
+      child: pw.Text(title, style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12)),
+    );
+
+    // Helper for standard items
+    pw.Widget itemRow(String name, double amount) => pw.Padding(
+      padding: const pw.EdgeInsets.only(top: 3, bottom: 3, left: 8),
+      child: pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        children: [
+          pw.Text(name, style: const pw.TextStyle(fontSize: 10)),
+          pw.Text(amount.toStringAsFixed(2), style: const pw.TextStyle(fontSize: 10)),
+        ],
+      ),
+    );
+
+    // Helper for totals
+    pw.Widget totalRow(String name, double amount) => pw.Container(
+      padding: const pw.EdgeInsets.symmetric(vertical: 6),
+      decoration: const pw.BoxDecoration(border: pw.Border(top: pw.BorderSide(color: PdfColors.grey600))),
+      child: pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        children: [
+          pw.Text(name, style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11)),
+          pw.Text(amount.toStringAsFixed(2), style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11)),
+        ],
+      ),
+    );
+
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (context) => [
+          pw.Text(title, style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
+          pw.SizedBox(height: 20),
+          
+          // TWO COLUMN LAYOUT
+          pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              // LEFT COLUMN: ASSETS
+              pw.Expanded(
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    sectionHeader('ASSETS'),
+                    pw.SizedBox(height: 8),
+                    sectionHeader('Current Assets'),
+                    ...assets.map((a) => itemRow(a['name'] ?? '', _toDouble(a['amount']))),
+                    pw.SizedBox(height: 12),
+                    totalRow('TOTAL ASSETS', totalAssets),
+                  ],
+                ),
+              ),
+              pw.SizedBox(width: 24),
+              // RIGHT COLUMN: LIABILITIES & EQUITY
+              pw.Expanded(
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    sectionHeader('LIABILITIES & OWNER\'S EQUITY'),
+                    pw.SizedBox(height: 8),
+                    sectionHeader('Current Liabilities'),
+                    ...liabilities.map((l) => itemRow(l['name'] ?? '', _toDouble(l['amount']))),
+                    pw.SizedBox(height: 8),
+                    totalRow('TOTAL LIABILITIES', totalLiabilities),
+                    pw.SizedBox(height: 16),
+                    sectionHeader('Owner\'s Equity'),
+                    ...equity.map((e) => itemRow(e['name'] ?? '', _toDouble(e['amount']))),
+                    pw.SizedBox(height: 8),
+                    totalRow('TOTAL LIABILITIES & EQUITY', totalLiabilities + totalEquity),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    await Printing.layoutPdf(onLayout: (format) async => doc.save());
+  }
 }
 
 class _StockReportPrintPreviewPage extends StatelessWidget {
@@ -6133,13 +6977,13 @@ class _StockReportPrintPreviewPage extends StatelessWidget {
   final DateTime generatedAt;
 
   const _StockReportPrintPreviewPage({
-    Key? key,
+    super.key,
     required this.title,
     required this.headers,
     required this.rows,
     required this.printedBy,
     required this.generatedAt,
-  }) : super(key: key);
+  });
 
   Future<Uint8List> _buildPdf(PdfPageFormat format) async {
     return _buildStockReportPdfBytes(
@@ -6160,7 +7004,7 @@ class _StockReportPrintPreviewPage extends StatelessWidget {
       generatedAt: generatedAt,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Stock Report',
       fileName: 'stock_report.xlsx',
       type: FileType.custom,
@@ -6168,11 +7012,10 @@ class _StockReportPrintPreviewPage extends StatelessWidget {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
-    final savedPath = savedUri.toFilePath();
     if (!context.mounted) {
       return;
     }

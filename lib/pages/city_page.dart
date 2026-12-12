@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class City {
   final String id;
@@ -25,21 +25,15 @@ class City {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'name': name,
-    'description': description,
-  };
-
-  factory City.fromJson(Map<String, dynamic> json) => City(
-    id: (json['id'] ?? '').toString(),
-    name: (json['name'] ?? '').toString(),
-    description: (json['description'] ?? '').toString(),
+  factory City.fromApi(Map<String, dynamic> json) => City(
+    id: (json['CityID'] ?? '').toString(),
+    name: (json['CityName'] ?? '').toString(),
+    description: (json['Description'] ?? '').toString(),
   );
 }
 
 class CityPage extends StatefulWidget {
-  const CityPage({Key? key}) : super(key: key);
+  const CityPage({super.key});
 
   @override
   State<CityPage> createState() => _CityPageState();
@@ -52,9 +46,7 @@ class _CityPageState extends State<CityPage> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
   City? _editingCity;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService = BusinessContextService();
-  static const String _citiesStorageKey = 'cities';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -63,28 +55,21 @@ class _CityPageState extends State<CityPage> {
   }
 
   Future<void> _loadCities() async {
-    final scopedKey = await _businessContextService.scopedKey(_citiesStorageKey);
-    final loadedCities = await _persistenceService.loadList<City>(
-      scopedKey,
-      (json) => City.fromJson(json),
-    );
-
-    if (!mounted) {
-      return;
+    try {
+      final data = await _apiClient.get('/cities');
+      final loadedCities = (data as List)
+          .map((json) => City.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        cities = loadedCities;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load cities: ${e.message}')),
+      );
     }
-
-    setState(() {
-      cities = loadedCities;
-    });
-  }
-
-  Future<void> _saveCities() async {
-    final scopedKey = await _businessContextService.scopedKey(_citiesStorageKey);
-    await _persistenceService.saveList<City>(
-      scopedKey,
-      cities,
-      (city) => city.toJson(),
-    );
   }
 
   @override
@@ -163,41 +148,41 @@ class _CityPageState extends State<CityPage> {
                 return;
               }
 
-              if (isEdit && _editingCity != null) {
-                final index = cities.indexWhere(
-                  (city) => city.id == _editingCity!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    cities[index] = _editingCity!.copyWith(
-                      name: _nameController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
-                  });
-                  await _saveCities();
+              final name = _nameController.text.trim();
+              final description = _descriptionController.text.trim();
+
+              try {
+                if (isEdit && _editingCity != null) {
+                  await _apiClient.put(
+                    '/cities/${_editingCity!.id}',
+                    body: {'CityName': name, 'Description': description},
+                  );
+                  await _loadCities();
                   if (!context.mounted) {
                     return;
                   }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('City updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post('/cities',
+                      body: {'CityName': name, 'Description': description});
+                  await _loadCities();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('City added successfully')),
+                  );
                 }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('City updated successfully')),
-                );
-              } else {
-                final newCity = City(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
-                setState(() {
-                  cities.add(newCity);
-                });
-                await _saveCities();
+              } on ApiException catch (e) {
                 if (!context.mounted) {
                   return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('City added successfully')),
+                  SnackBar(content: Text('Failed to save city: ${e.message}')),
                 );
+                return;
               }
 
               if (!context.mounted) {
@@ -227,10 +212,18 @@ class _CityPageState extends State<CityPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                cities.removeWhere((c) => c.id == city.id);
-              });
-              await _saveCities();
+              try {
+                await _apiClient.delete('/cities/${city.id}');
+                await _loadCities();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Failed to delete city: ${e.message}')),
+                );
+                return;
+              }
               if (!context.mounted) {
                 return;
               }
@@ -256,7 +249,7 @@ class _CityPageState extends State<CityPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('City Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -347,6 +340,7 @@ class _CityPageState extends State<CityPage> {
                       ),
                     )
                   : SingleChildScrollView(
+                      child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: DataTable(
                         columnSpacing: 16,
@@ -415,6 +409,7 @@ class _CityPageState extends State<CityPage> {
                           );
                         }).toList(),
                       ),
+                    ),
                     ),
             ),
           ],

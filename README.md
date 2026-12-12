@@ -67,8 +67,11 @@ pos_flutter_app
 ## Usage
 
 - Open the app and log in using your credentials.
+- The login page displays the POSPLUS branding from `assets/images/posplus_logo.png`.
+- The dashboard user menu shows the signed-in name, email, and a default profile avatar. Select **View Profile** for read-only account details or **Logoff** to clear the saved session and return to login. The sidebar Logoff action uses the same flow.
 - Navigate through the dashboard to view sales and branch information.
 - Use the settings page to configure your preferences.
+- The sale product selector loads the current catalog from `GET /products` through the configured API client. Keep the API running; product-loading failures are displayed in a notification.
 
 ## Contributing
 

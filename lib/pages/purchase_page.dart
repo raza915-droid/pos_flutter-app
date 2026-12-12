@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:pos_flutter_app/models/menu_section.dart';
 import 'package:pos_flutter_app/pages/purchase_form_page.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 import 'package:pos_flutter_app/widgets/menu_header.dart';
 
 class PurchasePage extends StatefulWidget {
@@ -8,10 +9,10 @@ class PurchasePage extends StatefulWidget {
   final ValueChanged<PurchaseFormMode>? onModeChanged;
 
   const PurchasePage({
-    Key? key,
+    super.key,
     this.initialMode = PurchaseFormMode.newPurchase,
     this.onModeChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<PurchasePage> createState() => _PurchasePageState();
@@ -49,6 +50,8 @@ class _PurchasePageState extends State<PurchasePage> {
         return 'Purchase Invoices';
       case PurchaseFormMode.order:
         return 'Purchase Order';
+      case PurchaseFormMode.edit:
+      return 'Edit Purchase';
     }
   }
 
@@ -59,17 +62,22 @@ class _PurchasePageState extends State<PurchasePage> {
         MenuHeader(section: MenuSection.purchase),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.all(16.0),
+            padding: EdgeInsets.all(
+              Responsive.value(context, mobile: 12.0, desktop: 16.0),
+            ),
             child: Column(
               children: [
                 Row(
                   children: [
-                    Text(
-                      _modeTitle(_selectedMode),
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xff2f3340),
+                    Expanded(
+                      child: Text(
+                        _modeTitle(_selectedMode),
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xff2f3340),
+                        ),
                       ),
                     ),
                   ],
@@ -78,7 +86,12 @@ class _PurchasePageState extends State<PurchasePage> {
                 Expanded(
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(8),
-                    child: Container(
+                    // ─────────────────────────────────────────────────
+                    // FIX: Use Material (not Container with color).
+                    // Material provides the required Material ancestor
+                    // for InkWell / IconButton / PopupMenuButton etc.
+                    // ─────────────────────────────────────────────────
+                    child: Material(
                       color: const Color(0xfff6f8fb),
                       child: PurchaseFormPage(
                         key: ValueKey<String>(

@@ -1,6 +1,6 @@
 # Point of Sale Flutter Application
 
-This project is a Point of Sale (POS) application built with Flutter. It allows users to manage branches, products, and sales transactions efficiently. The application communicates with a MySQL database through a backend API.
+This project is a Point of Sale (POS) application built with Flutter. It allows users to manage branches, products, and sales transactions efficiently.
 
 ## Project Structure
 
@@ -27,15 +27,6 @@ pos_flutter_app
 │       └── product_card.dart       # Product card widget
 ├── test                   # Test files
 │   └── widget_test.dart   # Widget tests
-├── backend                # Backend API files
-│   ├── api                # API related files
-│   │   ├── controllers
-│   │   │   └── pos_controller.php  # Controller for POS operations
-│   │   ├── config
-│   │   │   └── database.php         # Database configuration
-│   │   └── routes.php               # API routes
-│   └── sql                # SQL schema
-│       └── schema.sql    # Database schema
 ├── pubspec.yaml          # Flutter project configuration
 └── README.md             # Project documentation
 ```
@@ -52,12 +43,6 @@ pos_flutter_app
    ```
    flutter pub get
    ```
-
-3. **Configure the backend:**
-   - Navigate to the `backend/api/config/database.php` file and update the database connection parameters.
-
-4. **Set up the database:**
-   - Run the SQL schema located in `backend/sql/schema.sql` to create the necessary tables in your MySQL database.
 
 5. **Run the application:**
    ```

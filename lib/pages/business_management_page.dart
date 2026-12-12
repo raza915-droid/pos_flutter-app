@@ -2,8 +2,9 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
 import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Business {
   final String id;
@@ -48,41 +49,42 @@ class Business {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'name': name,
-    'address': address,
-    'phoneNo': phoneNo,
-    'ntnNo': ntnNo,
-    'strnNo': strnNo,
-    'logo': logo,
-    'description': description,
+  Map<String, dynamic> toApiBody() => {
+    'BusinessName': name,
+    'Address': address,
+    'Phone': phoneNo,
+    'City': '',
+    'NTN': ntnNo,
+    'STRN': strnNo,
+    'Logo': logo,
+    'Description': description,
   };
 
-  factory Business.fromJson(Map<String, dynamic> json) => Business(
-    id: (json['id'] ?? '').toString(),
-    name: (json['name'] ?? '').toString(),
-    address: (json['address'] ?? '').toString(),
-    phoneNo: (json['phoneNo'] ?? '').toString(),
-    ntnNo: (json['ntnNo'] ?? '').toString(),
-    strnNo: (json['strnNo'] ?? '').toString(),
-    logo: (json['logo'] ?? '').toString(),
-    description: (json['description'] ?? '').toString(),
+  factory Business.fromApi(Map<String, dynamic> json) => Business(
+    id: (json['BusinessID'] ?? '').toString(),
+    name: (json['BusinessName'] ?? '').toString(),
+    address: (json['Address'] ?? '').toString(),
+    phoneNo: (json['Phone'] ?? '').toString(),
+    ntnNo: (json['NTN'] ?? '').toString(),
+    strnNo: (json['STRN'] ?? '').toString(),
+    logo: (json['Logo'] ?? '').toString(),
+    description: (json['Description'] ?? '').toString(),
   );
 }
 
 class BusinessManagementPage extends StatefulWidget {
-  const BusinessManagementPage({Key? key}) : super(key: key);
+  const BusinessManagementPage({super.key});
 
   @override
   State<BusinessManagementPage> createState() => _BusinessManagementPageState();
 }
 
 class _BusinessManagementPageState extends State<BusinessManagementPage> {
-  final DataPersistenceService _persistenceService = DataPersistenceService();
+  final ApiClient _apiClient = ApiClient();
   final BusinessContextService _businessContextService = BusinessContextService();
 
   List<Business> businesses = [];
+  bool _isLoading = false;
   String _searchQuery = '';
   String? _activeBusinessId;
   Business? _editingBusiness;
@@ -103,28 +105,35 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
   }
 
   Future<void> _loadBusinesses() async {
-    final loadedBusinesses = await _persistenceService.loadList<Business>(
-      BusinessContextService.businessesStorageKey,
-      (json) => Business.fromJson(json),
-    );
-    final activeBusinessId = await _businessContextService.getActiveBusinessId();
-
-    if (!mounted) {
-      return;
-    }
-
     setState(() {
-      businesses = loadedBusinesses;
-      _activeBusinessId = activeBusinessId;
+      _isLoading = true;
     });
-  }
-
-  Future<void> _saveBusinesses() async {
-    await _persistenceService.saveList<Business>(
-      BusinessContextService.businessesStorageKey,
-      businesses,
-      (business) => business.toJson(),
-    );
+    final activeBusinessId = await _businessContextService.getActiveBusinessId();
+    try {
+      final data = await _apiClient.get('/business');
+      final loadedBusinesses = (data as List)
+          .map((json) => Business.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        businesses = loadedBusinesses;
+        _activeBusinessId = activeBusinessId;
+      });
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to load businesses: ${e.message}')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
 
   Future<void> _setActiveBusiness(String businessId) async {
@@ -255,7 +264,9 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
                     },
                   ),
                   const SizedBox(height: 10),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
                       ElevatedButton.icon(
                         onPressed: () async {
@@ -272,7 +283,6 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
                         icon: const Icon(Icons.upload_file),
                         label: const Text('Choose Logo'),
                       ),
-                      const SizedBox(width: 8),
                       OutlinedButton.icon(
                         onPressed: () {
                           _logoController.clear();
@@ -344,59 +354,56 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
                 return;
               }
 
-              if (isEdit && _editingBusiness != null) {
-                final index = businesses.indexWhere((b) => b.id == _editingBusiness!.id);
-                if (index != -1) {
-                  setState(() {
-                    businesses[index] = _editingBusiness!.copyWith(
-                      name: name,
-                      address: _addressController.text.trim(),
-                      phoneNo: _phoneNoController.text.trim(),
-                      ntnNo: _ntnNoController.text.trim(),
-                      strnNo: _strnNoController.text.trim(),
-                      logo: _logoController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
-                  });
-                  await _saveBusinesses();
-                }
-                if (!context.mounted) {
-                  return;
-                }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Business updated successfully')),
-                );
-              } else {
-                final newBusiness = Business(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: name,
-                  address: _addressController.text.trim(),
-                  phoneNo: _phoneNoController.text.trim(),
-                  ntnNo: _ntnNoController.text.trim(),
-                  strnNo: _strnNoController.text.trim(),
-                  logo: _logoController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              final editedBusiness = Business(
+                id: _editingBusiness?.id ?? '',
+                name: name,
+                address: _addressController.text.trim(),
+                phoneNo: _phoneNoController.text.trim(),
+                ntnNo: _ntnNoController.text.trim(),
+                strnNo: _strnNoController.text.trim(),
+                logo: _logoController.text.trim(),
+                description: _descriptionController.text.trim(),
+              );
 
-                setState(() {
-                  businesses.add(newBusiness);
-                });
-                await _saveBusinesses();
-                if (_activeBusinessId == null || _activeBusinessId!.isEmpty) {
-                  await _setActiveBusiness(newBusiness.id);
+              String? createdId;
+              try {
+                if (isEdit && _editingBusiness != null) {
+                  await _apiClient.put(
+                    '/business/${_editingBusiness!.id}',
+                    body: editedBusiness.toApiBody(),
+                  );
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Business updated successfully')),
+                  );
+                } else {
+                  final result = await _apiClient.post(
+                    '/business',
+                    body: editedBusiness.toApiBody(),
+                  );
+                  createdId = (result is Map ? result['BusinessID'] : null)?.toString();
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Business added successfully')),
+                  );
                 }
-                if (!context.mounted) {
-                  return;
-                }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Business added successfully')),
+              } on ApiException catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text('Failed to save business: ${e.message}')),
                 );
-              }
-
-              if (!context.mounted) {
                 return;
               }
-              Navigator.pop(context);
+
+              await _loadBusinesses();
+              if (createdId != null &&
+                  (_activeBusinessId == null || _activeBusinessId!.isEmpty)) {
+                await _setActiveBusiness(createdId);
+              }
+
+              if (!mounted) {
+                return;
+              }
+              navigator.pop();
                 },
                 child: Text(isEdit ? 'Update' : 'Add'),
               ),
@@ -417,17 +424,17 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
   }
 
   Future<String?> _pickLogoFile() async {
-    final result = await FilePicker.pickFiles(
+    final result = await FilePicker.platform.pickFiles(
       type: FileType.image,
       allowMultiple: false,
       withData: false,
     );
 
-    if (result.isEmpty) {
+    if (result == null || result.files.isEmpty) {
       return null;
     }
 
-    return result.single.path;
+    return result.files.single.path;
   }
 
   Widget _buildLogoPreview(String logoValue, {double size = 56}) {
@@ -515,15 +522,22 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
                 return;
               }
 
-              setState(() {
-                businesses.removeWhere((b) => b.id == business.id);
-              });
-              await _saveBusinesses();
-              if (!context.mounted) {
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              try {
+                await _apiClient.delete('/business/${business.id}');
+              } on ApiException catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text('Failed to delete business: ${e.message}')),
+                );
                 return;
               }
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
+              await _loadBusinesses();
+              if (!mounted) {
+                return;
+              }
+              navigator.pop();
+              messenger.showSnackBar(
                 const SnackBar(content: Text('Business deleted successfully')),
               );
             },
@@ -555,7 +569,7 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Business Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -602,7 +616,9 @@ class _BusinessManagementPageState extends State<BusinessManagementPage> {
             ),
             const SizedBox(height: 12),
             Expanded(
-              child: filteredBusinesses.isEmpty
+              child: _isLoading && businesses.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : filteredBusinesses.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,

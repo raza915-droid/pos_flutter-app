@@ -5,14 +5,15 @@ class MenuHeader extends StatelessWidget {
   final MenuSection section;
 
   const MenuHeader({
-    Key? key,
+    super.key,
     required this.section,
-  }) : super(key: key);
+  });
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      // 1. DECREASED PADDING: reduced vertical from 20 to 10
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           colors: [
@@ -40,19 +41,21 @@ class MenuHeader extends StatelessWidget {
       child: Row(
         children: [
           Container(
-            width: 52,
-            height: 52,
+            // 2. SMALLER ICON CONTAINER: reduced from 52x52 to 36x36
+            width: 36,
+            height: 36,
             decoration: BoxDecoration(
               color: section.color.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(10), // adjusted radius to match
             ),
             child: Icon(
               section.icon,
               color: section.color,
-              size: 28,
+              // 3. SMALLER ICON: reduced from 28 to 20
+              size: 20,
             ),
           ),
-          const SizedBox(width: 16),
+          const SizedBox(width: 12), // 4. REDUCED SPACING: from 16 to 12
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -61,7 +64,8 @@ class MenuHeader extends StatelessWidget {
                   section.title,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 24,
+                    // 5. SMALLER TITLE: reduced from 24 to 18
+                    fontSize: 18,
                     fontWeight: FontWeight.bold,
                     color: section.color,
                   ),
@@ -70,7 +74,8 @@ class MenuHeader extends StatelessWidget {
                   'Manage ${section.title.toLowerCase()} with a clearer workflow',
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 13,
+                    // 6. SMALLER SUBTITLE: reduced from 13 to 11
+                    fontSize: 11,
                     color: Color(0xff526071),
                     fontWeight: FontWeight.w500,
                   ),
@@ -80,7 +85,8 @@ class MenuHeader extends StatelessWidget {
           ),
           const SizedBox(width: 12),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            // 7. SMALLER BADGE PADDING: reduced from 10x6 to 8x4
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.75),
               borderRadius: BorderRadius.circular(20),
@@ -90,6 +96,8 @@ class MenuHeader extends StatelessWidget {
               style: TextStyle(
                 color: section.color,
                 fontWeight: FontWeight.w700,
+                // 8. SMALLER BADGE TEXT: explicit size 11
+                fontSize: 11,
               ),
             ),
           ),

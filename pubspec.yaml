@@ -6,24 +6,49 @@ publish_to: 'none'
 version: 1.0.0+1
 
 environment:
-  sdk: ">=2.15.0 <3.0.0"
+  sdk: '>=2.17.0 <4.0.0'
+  flutter: ">=3.0.0"
+
 
 dependencies:
   flutter:
     sdk: flutter
+    # ---- ADD THIS LINE ----
+  flutter_secure_storage: ^9.2.2
+
   mysql1: 0.20.0
   provider: ^6.0.0
   crypto: ^3.0.3
   shared_preferences: ^2.2.2
-  file_picker: ^12.2.0
-  pdf: ^3.12.0
-  printing: ^5.14.3
   excel: ^4.0.6
+  file_picker: ^8.1.4
+  pdf: ^3.11.1
+  printing: ^5.13.4
+  http: ^1.2.2
+  intl: ^0.20.3
 
 dev_dependencies:
+  flutter_launcher_icons: ^0.14.4
   flutter_lints: ^6.0.0
   flutter_test:
     sdk: flutter
+
+flutter_launcher_icons:
+  image_path: assets/icons/app_icon.png
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_foreground: assets/icons/app_icon_foreground.png
+  web:
+    generate: true
+    image_path: assets/icons/app_icon.png
+    background_color: "#FFFFFF"
+    theme_color: "#0D47A1"
+  windows:
+    generate: true
+    image_path: assets/icons/app_icon.png
+    icon_size: 256
 
 flutter:
   uses-material-design: true

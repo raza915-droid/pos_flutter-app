@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class AccountType {
   final String id;
@@ -25,21 +25,15 @@ class AccountType {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'name': name,
-    'description': description,
-  };
-
-  factory AccountType.fromJson(Map<String, dynamic> json) => AccountType(
-    id: (json['id'] ?? '').toString(),
-    name: (json['name'] ?? '').toString(),
-    description: (json['description'] ?? '').toString(),
+  factory AccountType.fromApi(Map<String, dynamic> json) => AccountType(
+    id: (json['AcctTypeID'] ?? '').toString(),
+    name: (json['AcctType'] ?? '').toString(),
+    description: (json['Category'] ?? '').toString(),
   );
 }
 
 class AccountTypePage extends StatefulWidget {
-  const AccountTypePage({Key? key}) : super(key: key);
+  const AccountTypePage({super.key});
 
   @override
   State<AccountTypePage> createState() => _AccountTypePageState();
@@ -52,9 +46,7 @@ class _AccountTypePageState extends State<AccountTypePage> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
   AccountType? _editingAccountType;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService = BusinessContextService();
-  static const String _accountTypesStorageKey = 'account_types';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -63,28 +55,26 @@ class _AccountTypePageState extends State<AccountTypePage> {
   }
 
   Future<void> _loadAccountTypes() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountTypesStorageKey);
-    final loadedAccountTypes = await _persistenceService.loadList<AccountType>(
-      scopedKey,
-      (json) => AccountType.fromJson(json),
-    );
-
-    if (!mounted) {
-      return;
+    try {
+      final data = await _apiClient.get('/acct-types');
+      final loadedAccountTypes = (data as List)
+          .map((json) =>
+              AccountType.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        accountTypes = loadedAccountTypes;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load account types: ${e.message}')),
+      );
     }
-
-    setState(() {
-      accountTypes = loadedAccountTypes;
-    });
-  }
-
-  Future<void> _saveAccountTypes() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountTypesStorageKey);
-    await _persistenceService.saveList<AccountType>(
-      scopedKey,
-      accountTypes,
-      (accountType) => accountType.toJson(),
-    );
   }
 
   @override
@@ -171,41 +161,41 @@ class _AccountTypePageState extends State<AccountTypePage> {
                 return;
               }
 
-              if (isEdit && _editingAccountType != null) {
-                final index = accountTypes.indexWhere(
-                  (at) => at.id == _editingAccountType!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    accountTypes[index] = _editingAccountType!.copyWith(
-                      name: _nameController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
-                  });
-                  await _saveAccountTypes();
+              final name = _nameController.text.trim();
+              final description = _descriptionController.text.trim();
+
+              try {
+                if (isEdit && _editingAccountType != null) {
+                  await _apiClient.put(
+                    '/acct-types/${_editingAccountType!.id}',
+                    body: {'AcctType': name, 'Category': description},
+                  );
+                  await _loadAccountTypes();
                   if (!context.mounted) {
                     return;
                   }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Account type updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post('/acct-types',
+                      body: {'AcctType': name, 'Category': description});
+                  await _loadAccountTypes();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Account type added successfully')),
+                  );
                 }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Account type updated successfully')),
-                );
-              } else {
-                final newAccountType = AccountType(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
-                setState(() {
-                  accountTypes.add(newAccountType);
-                });
-                await _saveAccountTypes();
+              } on ApiException catch (e) {
                 if (!context.mounted) {
                   return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Account type added successfully')),
+                  SnackBar(content: Text('Failed to save account type: ${e.message}')),
                 );
+                return;
               }
 
               if (!context.mounted) {
@@ -235,10 +225,18 @@ class _AccountTypePageState extends State<AccountTypePage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                accountTypes.removeWhere((at) => at.id == accountType.id);
-              });
-              await _saveAccountTypes();
+              try {
+                await _apiClient.delete('/acct-types/${accountType.id}');
+                await _loadAccountTypes();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Failed to delete account type: ${e.message}')),
+                );
+                return;
+              }
               if (!context.mounted) {
                 return;
               }
@@ -264,12 +262,15 @@ class _AccountTypePageState extends State<AccountTypePage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Account Type Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
                 const Text(
                   'Account Types',
@@ -355,7 +356,8 @@ class _AccountTypePageState extends State<AccountTypePage> {
                       ),
                     )
                   : SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
+                      child: HorizontalScrollTable(
+                      minWidth: 700,
                       child: DataTable(
                         columnSpacing: 16,
                         headingRowColor: WidgetStateProperty.all(
@@ -429,6 +431,7 @@ class _AccountTypePageState extends State<AccountTypePage> {
                             ],
                           );
                         }).toList(),
+                      ),
                       ),
                     ),
             ),

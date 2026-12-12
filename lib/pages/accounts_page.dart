@@ -9,8 +9,8 @@ import 'package:pos_flutter_app/models/menu_section.dart';
 import 'package:pos_flutter_app/pages/account_management_page.dart';
 import 'package:pos_flutter_app/pages/account_type_page.dart';
 import 'package:pos_flutter_app/pages/city_page.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 import 'package:pos_flutter_app/widgets/menu_header.dart';
 import 'package:printing/printing.dart';
 
@@ -27,10 +27,10 @@ class AccountsPage extends StatefulWidget {
   final ValueChanged<AccountsSubmenu>? onSubmenuChanged;
 
   const AccountsPage({
-    Key? key,
+    super.key,
     this.initialSubmenu = AccountsSubmenu.addAccount,
     this.onSubmenuChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<AccountsPage> createState() => _AccountsPageState();
@@ -75,7 +75,7 @@ class _AccountsPageState extends State<AccountsPage> {
         MenuHeader(section: MenuSection.accounts),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.all(16.0),
+            padding: Responsive.pagePadding(context),
             child: _buildContent(),
           ),
         ),
@@ -116,49 +116,28 @@ class _AccountLedgerRow {
     required this.balance,
     this.items = const [],
   });
-
-  _AccountLedgerRow copyWithBalance(double newBalance) => _AccountLedgerRow(
-        date: date,
-        invoiceNo: invoiceNo,
-        description: description,
-        debit: debit,
-        credit: credit,
-        balance: newBalance,
-        items: items,
-      );
 }
 
 class AccountLedgerPage extends StatefulWidget {
-  const AccountLedgerPage({Key? key}) : super(key: key);
+  const AccountLedgerPage({super.key});
 
   @override
   State<AccountLedgerPage> createState() => _AccountLedgerPageState();
 }
 
 class _AccountLedgerPageState extends State<AccountLedgerPage> {
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-
-  static const String _accountsStorageKey = 'accounts';
-  static const String _accountTypesStorageKey = 'account_types';
-  static const String _saleVouchersStorageKey = 'sale_vouchers';
-  static const String _purchaseVouchersStorageKey = 'purchase_vouchers';
-  static const String _vouchersStorageKey = 'vouchers';
-  static const String _saleReturnVouchersStorageKey = 'sale_return_vouchers';
+  final ApiClient _apiClient = ApiClient();
 
   List<Account> _accounts = [];
   List<AccountType> _accountTypes = [];
-  List<Map<String, dynamic>> _saleVouchers = [];
-  List<Map<String, dynamic>> _purchaseVouchers = [];
-  List<Map<String, dynamic>> _vouchers = [];
-  List<Map<String, dynamic>> _saleReturnVouchers = [];
 
   DateTime _fromDate = DateTime(DateTime.now().year, DateTime.now().month, 1);
   DateTime _toDate = DateTime.now();
   String _selectedAccountType = 'All Types';
   String? _selectedCustomer;
   List<_AccountLedgerRow> _ledgerRows = [];
+
+  bool _isLoading = false; // Added for UI feedback
 
   @override
   void initState() {
@@ -167,64 +146,45 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
   }
 
   Future<void> _loadData() async {
-    final accountsKey =
-        await _businessContextService.scopedKey(_accountsStorageKey);
-    final accountTypesKey =
-        await _businessContextService.scopedKey(_accountTypesStorageKey);
-    final saleKey =
-        await _businessContextService.scopedKey(_saleVouchersStorageKey);
-    final purchaseKey =
-        await _businessContextService.scopedKey(_purchaseVouchersStorageKey);
-    final vouchersKey =
-        await _businessContextService.scopedKey(_vouchersStorageKey);
-    final saleReturnKey =
-        await _businessContextService.scopedKey(_saleReturnVouchersStorageKey);
+    final accounts = await _loadAccountsFromApi();
+    final accountTypes = await _loadAccountTypesFromApi();
 
-    final accounts = await _persistenceService.loadList<Account>(
-      accountsKey,
-      (json) => Account.fromJson(json),
-    );
-    final accountTypes = await _persistenceService.loadList<AccountType>(
-      accountTypesKey,
-      (json) => AccountType.fromJson(json),
-    );
-    final saleVouchers =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      saleKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final purchaseVouchers =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      purchaseKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final vouchers = await _persistenceService.loadList<Map<String, dynamic>>(
-      vouchersKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-    final saleReturnVouchers =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      saleReturnKey,
-      (json) => Map<String, dynamic>.from(json),
-    );
-
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
 
     setState(() {
       _accounts = accounts;
       _accountTypes = accountTypes;
-      _saleVouchers = saleVouchers;
-      _purchaseVouchers = purchaseVouchers;
-      _vouchers = vouchers;
-      _saleReturnVouchers = saleReturnVouchers;
       if (_selectedCustomer != null &&
           !_accounts.any((a) => a.accountName == _selectedCustomer)) {
         _selectedCustomer = null;
       }
     });
-    _applyFilter();
+
+    // Apply the filter immediately after loading accounts
+    await _applyFilter();
+  }
+
+  Future<List<Account>> _loadAccountsFromApi() async {
+    try {
+      final data = await _apiClient.get('/accounts');
+      return (data as List)
+          .map((json) => Account.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+    } on ApiException catch (_) {
+      return [];
+    }
+  }
+
+  Future<List<AccountType>> _loadAccountTypesFromApi() async {
+    try {
+      final data = await _apiClient.get('/acct-types');
+      return (data as List)
+          .map((json) =>
+              AccountType.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+    } on ApiException catch (_) {
+      return [];
+    }
   }
 
   List<String> get _customerOptions {
@@ -267,7 +227,8 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
     return double.tryParse((value ?? '0').toString()) ?? 0;
   }
 
-  void _applyFilter() {
+  // --- REWRITTEN: Now fetches from the /ledger endpoint based on acctdetails ---
+  Future<void> _applyFilter() async {
     final account = _selectedAccountRecord;
     if (account == null) {
       setState(() {
@@ -276,237 +237,71 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
       return;
     }
 
-    final entries = <_AccountLedgerRow>[];
-
-    for (final item in _saleVouchers) {
-      if ((item['customerName'] ?? '').toString() != account.accountName) {
-        continue;
-      }
-      final date =
-          DateTime.tryParse((item['date'] ?? '').toString()) ?? DateTime.now();
-      final rawItems = item['items'];
-      double total = 0;
-      final lineItems = <_AccountLedgerLineItem>[];
-      if (rawItems is List) {
-        for (final entry in rawItems) {
-          if (entry is Map) {
-            final amount = _toDouble(entry['amount']);
-            total += amount;
-            lineItems.add(
-              _AccountLedgerLineItem(
-                productName: (entry['productName'] ?? '').toString(),
-                qty: _toDouble(entry['qty']),
-                rate: _toDouble(entry['rate']),
-                amount: amount,
-              ),
-            );
-          }
-        }
-      }
-      final netAmount =
-          (total - _toDouble(item['discount'])).clamp(0, double.infinity);
-      entries.add(
-        _AccountLedgerRow(
-          date: date,
-          invoiceNo: (item['voucherNo'] ?? '').toString(),
-          description: 'Sale Invoice',
-          debit: netAmount.toDouble(),
-          credit: _toDouble(item['cashReceived']),
-          balance: 0,
-          items: lineItems,
-        ),
-      );
-    }
-
-    for (final item in _saleReturnVouchers) {
-      if ((item['customerName'] ?? '').toString() != account.accountName) {
-        continue;
-      }
-      final date =
-          DateTime.tryParse((item['date'] ?? '').toString()) ?? DateTime.now();
-      final rawItems = item['items'];
-      double total = 0;
-      final lineItems = <_AccountLedgerLineItem>[];
-      if (rawItems is List) {
-        for (final entry in rawItems) {
-          if (entry is Map) {
-            final amount = _toDouble(entry['amount']);
-            total += amount;
-            lineItems.add(
-              _AccountLedgerLineItem(
-                productName: (entry['productName'] ?? '').toString(),
-                qty: _toDouble(entry['qty']),
-                rate: _toDouble(entry['rate']),
-                amount: amount,
-              ),
-            );
-          }
-        }
-      }
-      entries.add(
-        _AccountLedgerRow(
-          date: date,
-          invoiceNo: (item['voucherNo'] ?? '').toString(),
-          description: 'Sale Return',
-          debit: 0,
-          credit: total,
-          balance: 0,
-          items: lineItems,
-        ),
-      );
-    }
-
-    for (final item in _purchaseVouchers) {
-      if ((item['accountName'] ?? '').toString() != account.accountName) {
-        continue;
-      }
-      final invoiceNo = (item['invoiceNo'] ?? '').toString();
-      if (invoiceNo.startsWith('POR-')) {
-        continue;
-      }
-      final isReturn = item['isReturn'] == true || invoiceNo.startsWith('PR-');
-      final date =
-          DateTime.tryParse((item['date'] ?? '').toString()) ?? DateTime.now();
-      final rawItems = item['items'];
-      final lineItems = <_AccountLedgerLineItem>[];
-      var totalAmount = 0.0;
-      if (rawItems is List) {
-        for (final entry in rawItems) {
-          if (entry is Map) {
-            final amount = _toDouble(entry['amount']);
-            totalAmount += amount;
-            lineItems.add(
-              _AccountLedgerLineItem(
-                productName: (entry['productName'] ?? '').toString(),
-                qty: isReturn ? -_toDouble(entry['qtyPacks']) :
-                  _toDouble(entry['qtyPacks']),
-                rate: _toDouble(entry['rate']),
-                amount: isReturn ? -amount : amount,
-              ),
-            );
-          }
-        }
-      }
-      final netAmount = (totalAmount -
-            _toDouble(item['discount']))
-          .clamp(0, double.infinity)
-          .toDouble();
-      entries.add(
-        _AccountLedgerRow(
-          date: date,
-          invoiceNo: invoiceNo,
-          description: isReturn ? 'Purchase Return' : 'Purchase Invoice',
-          debit: isReturn ? netAmount : _toDouble(item['cashPaid']),
-          credit: isReturn ? _toDouble(item['cashPaid']) : netAmount,
-          balance: 0,
-          items: lineItems,
-        ),
-      );
-    }
-
-    for (final item in _vouchers) {
-      final voucherNo = (item['voucherNo'] ?? '').toString();
-      final normalized = voucherNo.trim().toUpperCase();
-      final customerName = (item['customerName'] ?? '').toString();
-      final amount = _toDouble(item['amountReceived']);
-      final date =
-          DateTime.tryParse((item['date'] ?? '').toString()) ?? DateTime.now();
-
-      if (normalized.startsWith('JV-')) {
-        final parties = customerName.split('->');
-        if (parties.length != 2) {
-          continue;
-        }
-        final debitAccount = parties[0].trim();
-        final creditAccount = parties[1].trim();
-        if (debitAccount == account.accountName) {
-          entries.add(
-            _AccountLedgerRow(
-              date: date,
-              invoiceNo: voucherNo,
-              description: 'Journal Voucher',
-              debit: amount,
-              credit: 0,
-              balance: 0,
-            ),
-          );
-        }
-        if (creditAccount == account.accountName) {
-          entries.add(
-            _AccountLedgerRow(
-              date: date,
-              invoiceNo: voucherNo,
-              description: 'Journal Voucher',
-              debit: 0,
-              credit: amount,
-              balance: 0,
-            ),
-          );
-        }
-        continue;
-      }
-
-      if (customerName != account.accountName) {
-        continue;
-      }
-
-      if (normalized.startsWith('CP-')) {
-        entries.add(
-          _AccountLedgerRow(
-            date: date,
-            invoiceNo: voucherNo,
-            description: 'Cash Paid Voucher',
-            debit: amount,
-            credit: 0,
-            balance: 0,
-          ),
-        );
-      } else {
-        entries.add(
-          _AccountLedgerRow(
-            date: date,
-            invoiceNo: voucherNo,
-            description: 'Cash Receipt Voucher',
-            debit: 0,
-            credit: amount,
-            balance: 0,
-          ),
-        );
-      }
-    }
-
-    final fromDate = DateTime(_fromDate.year, _fromDate.month, _fromDate.day);
-    final toDate = DateTime(
-      _toDate.year,
-      _toDate.month,
-      _toDate.day,
-      23,
-      59,
-      59,
-      999,
-    );
-    final filtered = entries.where((row) {
-      if (row.date.isBefore(fromDate)) {
-        return false;
-      }
-      if (row.date.isAfter(toDate)) {
-        return false;
-      }
-      return true;
-    }).toList()
-      ..sort((a, b) => a.date.compareTo(b.date));
-
-    var runningBalance = account.openingBalance;
-    final result = <_AccountLedgerRow>[];
-    for (final row in filtered) {
-      runningBalance = runningBalance + row.debit - row.credit;
-      result.add(row.copyWithBalance(runningBalance));
-    }
-
     setState(() {
-      _ledgerRows = result;
+      _isLoading = true;
     });
+
+    final fromStr = _formatDate(_fromDate);
+    final toStr = _formatDate(_toDate);
+    final acctId = account.acctId;
+
+    try {
+      final response = await _apiClient
+          .get('/ledger?acctId=$acctId&fromDate=$fromStr&toDate=$toStr');
+
+      final List<_AccountLedgerRow> fetchedRows = (response as List).map((json) {
+        // 👈 FIX: Check for InvoiceNo, VoucherNo, or DocumentNo
+        String docNo = '';
+        if (json['InvoiceNo'] != null && json['InvoiceNo'].toString().isNotEmpty) {
+           docNo = json['InvoiceNo'].toString();
+        } else if (json['VoucherNo'] != null && json['VoucherNo'].toString().isNotEmpty) {
+           docNo = json['VoucherNo'].toString();
+        } else if (json['DocumentNo'] != null) {
+           docNo = json['DocumentNo'].toString();
+        }
+
+        // 👈 FIX: Check for lowercase keys just in case
+        if (docNo.isEmpty && json['invoiceNo'] != null) {
+           docNo = json['invoiceNo'].toString();
+        }
+        
+        return _AccountLedgerRow(
+          date: DateTime.tryParse(json['date'] ?? json['Date'] ?? '') ?? DateTime.now(),
+          invoiceNo: docNo, 
+          // 👈 FIX: If description is empty, show "Voucher Entry"
+          description: (json['description']?.toString().isEmpty ?? true) 
+              ? 'Voucher Entry' 
+              : json['description'].toString(),
+          debit: _toDouble(json['debit'] ?? json['Debit']),
+          credit: _toDouble(json['credit'] ?? json['Credit']),
+          balance: _toDouble(json['balance'] ?? json['Balance']),
+          items: [], 
+        );
+;
+      }).toList();
+
+      if (!mounted) return;
+      setState(() {
+        _ledgerRows = fetchedRows;
+      });
+    } on ApiException catch (e) {
+      debugPrint('Error fetching ledger: $e');
+      if (!mounted) return;
+      setState(() {
+        _ledgerRows = [];
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load ledger: ${e.message}')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
+
 
   Future<void> _pickDate({required bool isFromDate}) async {
     final picked = await showDatePicker(
@@ -572,7 +367,7 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
       closingBalance: _closingBalance,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Account Ledger',
       fileName: 'account_ledger_${account.accountName}.xlsx',
       type: FileType.custom,
@@ -580,12 +375,11 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
     try {
-      final savedPath = savedUri.toFilePath();
       if (!mounted) {
         return;
       }
@@ -725,8 +519,28 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
     );
   }
 
+  Widget _responsiveFields(List<Widget> fields) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const spacing = 14.0;
+        final w = constraints.maxWidth;
+        final columns = w >= 900 ? 4 : (w >= 520 ? 2 : 1);
+        final fieldWidth = (w - spacing * (columns - 1)) / columns;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: 14,
+          crossAxisAlignment: WrapCrossAlignment.end,
+          children: [
+            for (final field in fields) SizedBox(width: fieldWidth, child: field),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _sectionHeading(String title) {
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Container(
           width: 4,
@@ -734,12 +548,15 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
           color: const Color(0xfff2c94c),
         ),
         const SizedBox(width: 10),
-        Text(
-          title,
-          style: const TextStyle(
-            fontSize: 26,
-            fontWeight: FontWeight.w700,
-            color: Color(0xff2d3d57),
+        Flexible(
+          child: Text(
+            title,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 26,
+              fontWeight: FontWeight.w700,
+              color: Color(0xff2d3d57),
+            ),
           ),
         ),
       ],
@@ -782,14 +599,18 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
         _ledgerRows.fold<double>(0, (sum, row) => sum + row.debit);
     final totalCredit =
         _ledgerRows.fold<double>(0, (sum, row) => sum + row.credit);
-    final closingBalance =
-        _ledgerRows.isNotEmpty ? _ledgerRows.last.balance : (account?.openingBalance ?? 0);
+    final closingBalance = _ledgerRows.isNotEmpty
+        ? _ledgerRows.last.balance
+        : (account?.openingBalance ?? 0);
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(16.0),
+      padding: Responsive.pagePadding(context),
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+        padding: EdgeInsets.symmetric(
+          horizontal: Responsive.value(context, mobile: 12.0, desktop: 18.0),
+          vertical: 14,
+        ),
         decoration: BoxDecoration(
           color: const Color(0xfff5f5f6),
           borderRadius: BorderRadius.circular(18),
@@ -807,27 +628,18 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
               ),
             ),
             const SizedBox(height: 18),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: _buildDateField(
+            _responsiveFields([
+                _buildDateField(
                     label: 'FROM DATE',
                     value: _formatDate(_fromDate),
                     onTap: () => _pickDate(isFromDate: true),
-                  ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: _buildDateField(
+                _buildDateField(
                     label: 'TO DATE',
                     value: _formatDate(_toDate),
                     onTap: () => _pickDate(isFromDate: false),
-                  ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: _buildLabeledDropdown<String>(
+                _buildLabeledDropdown<String>(
                     label: 'ACCOUNT TYPE',
                     value: _selectedAccountType,
                     items: [
@@ -847,11 +659,8 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                         }
                       });
                     },
-                  ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: _buildLabeledDropdown<String?>(
+                _buildLabeledDropdown<String?>(
                     label: 'CUSTOMER',
                     value: _selectedCustomer,
                     items: _customerOptions,
@@ -861,17 +670,17 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                         _selectedCustomer = value;
                       });
                     },
-                  ),
                 ),
-              ],
-            ),
+            ]),
             const SizedBox(height: 18),
-            Row(
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
               children: [
                 SizedBox(
                   height: 44,
                   child: ElevatedButton.icon(
-                    onPressed: _loadData,
+                    onPressed: _isLoading ? null : () => _applyFilter(),
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xff7c6fee),
                       foregroundColor: Colors.white,
@@ -879,11 +688,16 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                         borderRadius: BorderRadius.circular(8),
                       ),
                     ),
-                    icon: const Icon(Icons.search, size: 18),
+                    icon: _isLoading
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                                color: Colors.white, strokeWidth: 2))
+                        : const Icon(Icons.search, size: 18),
                     label: const Text('Filter'),
                   ),
                 ),
-                const SizedBox(width: 12),
                 SizedBox(
                   height: 44,
                   child: ElevatedButton.icon(
@@ -899,7 +713,6 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                     label: const Text('Print Preview'),
                   ),
                 ),
-                const SizedBox(width: 12),
                 SizedBox(
                   height: 44,
                   child: ElevatedButton.icon(
@@ -921,29 +734,37 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
             Center(child: _sectionHeading('Account Details')),
             const SizedBox(height: 10),
             const Divider(),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final left = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _infoLine('Customer Name:', account?.accountName ?? ''),
+                    _infoLine('Address:', account?.address ?? ''),
+                    _infoLine('City:', account?.cityName ?? ''),
+                  ],
+                );
+                final right = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _infoLine('From', _formatDate(_fromDate)),
+                    _infoLine('To', _formatDate(_toDate)),
+                  ],
+                );
+                if (constraints.maxWidth < 560) {
+                  return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _infoLine('Customer Name:', account?.accountName ?? ''),
-                      _infoLine('Address:', account?.address ?? ''),
-                      _infoLine('City:', account?.cityName ?? ''),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _infoLine('From', _formatDate(_fromDate)),
-                      _infoLine('To', _formatDate(_toDate)),
-                    ],
-                  ),
-                ),
-              ],
+                    children: [left, right],
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: left),
+                    Expanded(child: right),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 10),
             Container(
@@ -952,7 +773,16 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                 border: Border.all(color: const Color(0xffd5d9e2)),
                 borderRadius: BorderRadius.circular(4),
               ),
-              child: Column(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final tableWidth =
+                      constraints.maxWidth > 680 ? constraints.maxWidth : 680.0;
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    primary: false,
+                    child: SizedBox(
+                      width: tableWidth,
+                      child: Column(
                 children: [
                   Container(
                     color: const Color(0xfff0f3f7),
@@ -987,7 +817,13 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                       ],
                     ),
                   ),
-                  if (_ledgerRows.isEmpty)
+                  if (_isLoading)
+                    const Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 10, vertical: 20),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (_ledgerRows.isEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 10, vertical: 14),
@@ -1073,6 +909,10 @@ class _AccountLedgerPageState extends State<AccountLedgerPage> {
                   ),
                 ],
               ),
+                    ),
+                  );
+                },
+              ),
             ),
           ],
         ),
@@ -1091,7 +931,7 @@ class _AccountLedgerPrintPreviewPage extends StatelessWidget {
   final double closingBalance;
 
   const _AccountLedgerPrintPreviewPage({
-    Key? key,
+    super.key,
     required this.account,
     required this.fromDate,
     required this.toDate,
@@ -1099,7 +939,7 @@ class _AccountLedgerPrintPreviewPage extends StatelessWidget {
     required this.totalDebit,
     required this.totalCredit,
     required this.closingBalance,
-  }) : super(key: key);
+  });
 
   Future<Uint8List> _buildPdf(PdfPageFormat format) async {
     return _buildAccountLedgerPdfBytes(
@@ -1124,7 +964,7 @@ class _AccountLedgerPrintPreviewPage extends StatelessWidget {
       closingBalance: closingBalance,
     );
 
-    final savedUri = await FilePicker.saveFile(
+    final savedPath = await FilePicker.platform.saveFile(
       dialogTitle: 'Save Account Ledger',
       fileName: 'account_ledger_${account.accountName}.xlsx',
       type: FileType.custom,
@@ -1132,11 +972,10 @@ class _AccountLedgerPrintPreviewPage extends StatelessWidget {
       bytes: bytes,
     );
 
-    if (savedUri == null) {
+    if (savedPath == null) {
       return;
     }
 
-    final savedPath = savedUri.toFilePath();
     if (!context.mounted) {
       return;
     }

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Account {
   final String id;
@@ -32,6 +32,11 @@ class Account {
     required this.ntn,
     required this.strn,
   });
+
+  // ADD THIS GETTER: 
+  // This bridges the String 'id' from your API to the Integer 'acctId' 
+  // expected by your Node.js /ledger endpoint.
+  int get acctId => int.tryParse(id) ?? 0;
 
   Account copyWith({
     String? id,
@@ -65,43 +70,59 @@ class Account {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'accountCode': accountCode,
-    'accountName': accountName,
-    'accountType': accountType,
-    'address': address,
-    'cityName': cityName,
-    'phoneNo': phoneNo,
-    'mobileNo': mobileNo,
-    'openingBalance': openingBalance,
-    'status': status,
-    'cnic': cnic,
-    'ntn': ntn,
-    'strn': strn,
-  };
+  factory Account.fromApi(Map<String, dynamic> json) {
+    double asDouble(dynamic v) =>
+        (v is num) ? v.toDouble() : double.tryParse((v ?? '0').toString()) ?? 0;
+    return Account(
+      id: (json['AcctID'] ?? '').toString(),
+      accountCode: (json['AcctCode'] ?? '').toString(),
+      accountName: (json['AcctName'] ?? '').toString(),
+      accountType: (json['AcctType'] ?? '').toString(),
+      address: (json['Address'] ?? '').toString(),
+      cityName: (json['CityName'] ?? '').toString(),
+      phoneNo: (json['PhoneNo'] ?? '').toString(),
+      mobileNo: (json['MobileNo1'] ?? '').toString(),
+      openingBalance: asDouble(json['OBalance']),
+      status: (json['Status'] ?? 'Active').toString(),
+      cnic: (json['CNIC'] ?? '').toString(),
+      ntn: (json['NTN'] ?? '').toString(),
+      strn: (json['STRN'] ?? '').toString(),
+    );
+  }
+}
 
-  factory Account.fromJson(Map<String, dynamic> json) => Account(
-    id: (json['id'] ?? '').toString(),
-    accountCode: (json['accountCode'] ?? '').toString(),
-    accountName: (json['accountName'] ?? '').toString(),
-    accountType: (json['accountType'] ?? '').toString(),
-    address: (json['address'] ?? '').toString(),
-    cityName: (json['cityName'] ?? '').toString(),
-    phoneNo: (json['phoneNo'] ?? '').toString(),
-    mobileNo: (json['mobileNo'] ?? '').toString(),
-    openingBalance: (json['openingBalance'] is num)
-        ? (json['openingBalance'] as num).toDouble()
-        : double.tryParse((json['openingBalance'] ?? '0').toString()) ?? 0,
-    status: (json['status'] ?? 'Active').toString(),
-    cnic: (json['cnic'] ?? '').toString(),
-    ntn: (json['ntn'] ?? '').toString(),
-    strn: (json['strn'] ?? '').toString(),
-  );
+class _FormRow extends StatelessWidget {
+  final List<Widget> children;
+
+  const _FormRow({required this.children});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 520) {
+          return Row(children: children);
+        }
+        final fields = [
+          for (final child in children)
+            if (child is Expanded) child.child,
+        ];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var i = 0; i < fields.length; i++) ...[
+              if (i > 0) const SizedBox(height: 16),
+              fields[i],
+            ],
+          ],
+        );
+      },
+    );
+  }
 }
 
 class AccountManagementPage extends StatefulWidget {
-  const AccountManagementPage({Key? key}) : super(key: key);
+  const AccountManagementPage({super.key});
 
   @override
   State<AccountManagementPage> createState() => _AccountManagementPageState();
@@ -134,102 +155,178 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
   // Master data lists
   List<String> accountTypes = [];
   List<String> cities = [];
-  final List<String> statuses = ['Active', 'In-Active'];
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService = BusinessContextService();
-  static const String _accountsStorageKey = 'accounts';
-  static const String _accountTypesStorageKey = 'account_types';
-  static const String _citiesStorageKey = 'cities';
+  List<String> statuses = ['Active', 'In-Active'];
+  List<Map<String, String>> _accountTypeRecords = [];
+  List<Map<String, String>> _cityRecords = [];
+  List<Map<String, String>> _statusRecords = [];
+  final ApiClient _apiClient = ApiClient();
+
+  String? _accountTypeIdByName(String? name) {
+    if (name == null) return null;
+    for (final record in _accountTypeRecords) {
+      if (record['name'] == name) return record['id'];
+    }
+    return null;
+  }
+
+  String? _cityIdByName(String? name) {
+    if (name == null) return null;
+    for (final record in _cityRecords) {
+      if (record['name'] == name) return record['id'];
+    }
+    return null;
+  }
+
+  String? _statusIdByName(String? name) {
+    if (name == null) return null;
+    for (final record in _statusRecords) {
+      if (record['name'] == name) return record['id'];
+    }
+    return null;
+  }
 
   @override
   void initState() {
     super.initState();
     _loadAccountTypes();
     _loadCities();
+    _loadStatuses();
     _loadAccounts();
   }
 
-  Future<void> _loadAccountTypes() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountTypesStorageKey);
-    final loadedAccountTypes = await _persistenceService.loadList<Map<String, dynamic>>(
-      scopedKey,
-      (json) => json,
-    );
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      accountTypes = loadedAccountTypes
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toSet()
+  Future<void> _loadStatuses() async {
+    try {
+      final data = await _apiClient.get('/statuses');
+      final records = (data as List)
+          .map((item) => {
+                'id': ((item as Map)['StatusID'] ?? '').toString(),
+                'name': (item['Status'] ?? '').toString().trim(),
+              })
+          .where((record) => record['name']!.isNotEmpty)
           .toList();
 
-      if (_selectedAccountType != null &&
-          !accountTypes.contains(_selectedAccountType)) {
-        _selectedAccountType = null;
+      if (!mounted || records.isEmpty) {
+        return;
       }
 
-      if (_selectedFilterAccountType != null &&
-          !accountTypes.contains(_selectedFilterAccountType)) {
-        _selectedFilterAccountType = null;
+      setState(() {
+        _statusRecords = records;
+        statuses = records.map((r) => r['name']!).toSet().toList();
+
+        if (!statuses.contains(_selectedStatus)) {
+          _selectedStatus = statuses.first;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
       }
-    });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load statuses: ${e.message}')),
+      );
+    }
+  }
+
+  Future<void> _loadAccountTypes() async {
+    try {
+      final data = await _apiClient.get('/acct-types');
+      final records = (data as List)
+          .map((item) => {
+                'id': ((item as Map)['AcctTypeID'] ?? '').toString(),
+                'name': (item['AcctType'] ?? '').toString().trim(),
+              })
+          .where((record) => record['name']!.isNotEmpty)
+          .toList();
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _accountTypeRecords = records;
+        accountTypes = records.map((r) => r['name']!).toSet().toList();
+
+        if (_selectedAccountType != null &&
+            !accountTypes.contains(_selectedAccountType)) {
+          _selectedAccountType = null;
+        }
+
+        if (_selectedFilterAccountType != null &&
+            !accountTypes.contains(_selectedFilterAccountType)) {
+          _selectedFilterAccountType = null;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load account types: ${e.message}')),
+      );
+    }
   }
 
   Future<void> _loadAccounts() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountsStorageKey);
-    final loadedAccounts = await _persistenceService.loadList<Account>(
-      scopedKey,
-      (json) => Account.fromJson(json),
-    );
+    try {
+      final data = await _apiClient.get('/accounts');
+      final loadedAccounts = (data as List)
+          .map((json) =>
+              Account.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
 
-    if (!mounted) {
-      return;
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        accounts = loadedAccounts;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load accounts: ${e.message}')),
+      );
     }
-
-    setState(() {
-      accounts = loadedAccounts;
-    });
   }
 
   Future<void> _loadCities() async {
-    final scopedKey = await _businessContextService.scopedKey(_citiesStorageKey);
-    final loadedCities = await _persistenceService.loadList<Map<String, dynamic>>(
-      scopedKey,
-      (json) => json,
-    );
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      cities = loadedCities
-          .map((item) => (item['name'] as String?)?.trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .toSet()
+    try {
+      final data = await _apiClient.get('/cities');
+      final records = (data as List)
+          .map((item) => {
+                'id': ((item as Map)['CityID'] ?? '').toString(),
+                'name': (item['CityName'] ?? '').toString().trim(),
+              })
+          .where((record) => record['name']!.isNotEmpty)
           .toList();
 
-      if (_selectedCity != null && !cities.contains(_selectedCity)) {
-        _selectedCity = null;
+      if (!mounted) {
+        return;
       }
 
-      if (_selectedFilterCity != null && !cities.contains(_selectedFilterCity)) {
-        _selectedFilterCity = null;
-      }
-    });
-  }
+      setState(() {
+        _cityRecords = records;
+        cities = records.map((r) => r['name']!).toSet().toList();
 
-  Future<void> _saveAccounts() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountsStorageKey);
-    await _persistenceService.saveList<Account>(
-      scopedKey,
-      accounts,
-      (account) => account.toJson(),
-    );
+        if (_selectedCity != null && !cities.contains(_selectedCity)) {
+          _selectedCity = null;
+        }
+
+        if (_selectedFilterCity != null &&
+            !cities.contains(_selectedFilterCity)) {
+          _selectedFilterCity = null;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load cities: ${e.message}')),
+      );
+    }
   }
 
   @override
@@ -371,8 +468,10 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
     showDialog(
       context: context,
       builder: (context) => Dialog(
+        insetPadding:
+            const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         child: Container(
-          width: 1000,
+          width: Responsive.dialogWidth(context, 1000),
           constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.9),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
@@ -411,12 +510,13 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
               // Content
               Expanded(
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
+                  padding: EdgeInsets.all(
+                      Responsive.value(context, mobile: 16.0, desktop: 24.0)),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       // Row 1: Account Name, Account Type, City, Status
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
@@ -460,6 +560,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                                 ),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
+                                  isExpanded: true,
                                   initialValue: accountTypes.contains(_selectedAccountType)
                                       ? _selectedAccountType
                                       : null,
@@ -503,6 +604,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                                 ),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
+                                  isExpanded: true,
                                   initialValue: cities.contains(_selectedCity)
                                       ? _selectedCity
                                       : null,
@@ -545,6 +647,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                                 ),
                                 const SizedBox(height: 8),
                                 DropdownButtonFormField<String>(
+                                  isExpanded: true,
                                   initialValue: _selectedStatus,
                                   hint: const Text('Select Status'),
                                   items: statuses.map((status) {
@@ -575,7 +678,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                       ),
                       const SizedBox(height: 20),
                       // Row 2: Account Code and Address
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
@@ -641,7 +744,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                       ),
                       const SizedBox(height: 20),
                       // Row 3: Phone No, Mobile No, Opening Balance
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
@@ -734,7 +837,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                       ),
                       const SizedBox(height: 20),
                       // Row 4: CNIC, NTN, STRN
-                      Row(
+                      _FormRow(
                         children: [
                           Expanded(
                             child: Column(
@@ -868,31 +971,30 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                         }
 
                         try {
+                          final body = {
+                            'AcctTypeID': _accountTypeIdByName(_selectedAccountType),
+                            'AcctName': _accountNameController.text.trim(),
+                            'Address': _addressController.text.trim(),
+                            'CityID': _cityIdByName(_selectedCity),
+                            'PhoneNo': _phoneNoController.text.trim(),
+                            'MobileNo1': _mobileNoController.text.trim(),
+                            'OBalance':
+                                double.tryParse(_openingBalanceController.text) ?? 0,
+                            'AcctCode': accountCode,
+                            'CNIC': _cnicController.text.trim(),
+                            'NTN': _ntnController.text.trim(),
+                            'STRN': _strnController.text.trim(),
+                            'StatusID': _statusIdByName(_selectedStatus),
+                          };
+
                           if (isEdit && _editingAccount != null) {
-                            final index = accounts.indexWhere(
-                              (account) => account.id == _editingAccount!.id,
+                            await _apiClient.put(
+                              '/accounts/${_editingAccount!.id}',
+                              body: body,
                             );
-                            if (index != -1) {
-                              setState(() {
-                                accounts[index] = _editingAccount!.copyWith(
-                                  accountCode: accountCode,
-                                  accountName: _accountNameController.text.trim(),
-                                  accountType: _selectedAccountType!,
-                                  address: _addressController.text.trim(),
-                                  cityName: _selectedCity!,
-                                  phoneNo: _phoneNoController.text.trim(),
-                                  mobileNo: _mobileNoController.text.trim(),
-                                  openingBalance: double.tryParse(_openingBalanceController.text) ?? 0,
-                                  status: _selectedStatus!,
-                                  cnic: _cnicController.text.trim(),
-                                  ntn: _ntnController.text.trim(),
-                                  strn: _strnController.text.trim(),
-                                );
-                              });
-                              await _saveAccounts();
-                              if (!context.mounted) {
-                                return;
-                              }
+                            await _loadAccounts();
+                            if (!context.mounted) {
+                              return;
                             }
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
@@ -900,25 +1002,8 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                               ),
                             );
                           } else {
-                            final newAccount = Account(
-                              id: DateTime.now().millisecondsSinceEpoch.toString(),
-                              accountCode: accountCode,
-                              accountName: _accountNameController.text.trim(),
-                              accountType: _selectedAccountType!,
-                              address: _addressController.text.trim(),
-                              cityName: _selectedCity!,
-                              phoneNo: _phoneNoController.text.trim(),
-                              mobileNo: _mobileNoController.text.trim(),
-                              openingBalance: double.tryParse(_openingBalanceController.text) ?? 0,
-                              status: _selectedStatus!,
-                              cnic: _cnicController.text.trim(),
-                              ntn: _ntnController.text.trim(),
-                              strn: _strnController.text.trim(),
-                            );
-                            setState(() {
-                              accounts.add(newAccount);
-                            });
-                            await _saveAccounts();
+                            await _apiClient.post('/accounts', body: body);
+                            await _loadAccounts();
                             if (!context.mounted) {
                               return;
                             }
@@ -932,10 +1017,10 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                             return;
                           }
                           Navigator.pop(context);
-                        } catch (e) {
+                        } on ApiException catch (e) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text('Error: ${e.toString()}'),
+                              content: Text('Error: ${e.message}'),
                             ),
                           );
                         }
@@ -967,10 +1052,18 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                accounts.removeWhere((a) => a.id == account.id);
-              });
-              await _saveAccounts();
+              try {
+                await _apiClient.delete('/accounts/${account.id}');
+                await _loadAccounts();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Failed to delete account: ${e.message}')),
+                );
+                return;
+              }
               if (!context.mounted) {
                 return;
               }
@@ -996,12 +1089,15 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Account Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
                 const Text(
                   'Accounts',
@@ -1046,77 +1142,90 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
               },
             ),
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: accountTypes.contains(_selectedFilterAccountType)
-                        ? _selectedFilterAccountType
-                        : null,
-                    hint: const Text('Filter by Account Type'),
-                    items: accountTypes.map((type) {
-                      return DropdownMenuItem(
-                        value: type,
-                        child: Text(type),
-                      );
-                    }).toList(),
-                    onChanged: (value) {
-                      setState(() {
-                        _selectedFilterAccountType = value;
-                      });
-                    },
-                    decoration: InputDecoration(
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: cities.contains(_selectedFilterCity)
-                        ? _selectedFilterCity
-                        : null,
-                    hint: const Text('Filter by City'),
-                    items: cities.map((city) {
-                      return DropdownMenuItem(
-                        value: city,
-                        child: Text(city),
-                      );
-                    }).toList(),
-                    onChanged: (value) {
-                      setState(() {
-                        _selectedFilterCity = value;
-                      });
-                    },
-                    decoration: InputDecoration(
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 600;
+                final fieldWidth = narrow
+                    ? constraints.maxWidth
+                    : (constraints.maxWidth - 12 * 3 - 150) / 2;
+                return Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: fieldWidth < 160 ? 160 : fieldWidth,
+                      child: DropdownButtonFormField<String>(
+                        isExpanded: true,
+                        initialValue: accountTypes.contains(_selectedFilterAccountType)
+                            ? _selectedFilterAccountType
+                            : null,
+                        hint: const Text('Filter by Account Type'),
+                        items: accountTypes.map((type) {
+                          return DropdownMenuItem(
+                            value: type,
+                            child: Text(type),
+                          );
+                        }).toList(),
+                        onChanged: (value) {
+                          setState(() {
+                            _selectedFilterAccountType = value;
+                          });
+                        },
+                        decoration: InputDecoration(
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    setState(() {
-                      _selectedFilterAccountType = null;
-                      _selectedFilterCity = null;
-                    });
-                  },
-                  icon: const Icon(Icons.filter_alt_off),
-                  label: const Text('Clear Filters'),
-                ),
-              ],
+                    SizedBox(
+                      width: fieldWidth < 160 ? 160 : fieldWidth,
+                      child: DropdownButtonFormField<String>(
+                        isExpanded: true,
+                        initialValue: cities.contains(_selectedFilterCity)
+                            ? _selectedFilterCity
+                            : null,
+                        hint: const Text('Filter by City'),
+                        items: cities.map((city) {
+                          return DropdownMenuItem(
+                            value: city,
+                            child: Text(city),
+                          );
+                        }).toList(),
+                        onChanged: (value) {
+                          setState(() {
+                            _selectedFilterCity = value;
+                          });
+                        },
+                        decoration: InputDecoration(
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        setState(() {
+                          _selectedFilterAccountType = null;
+                          _selectedFilterCity = null;
+                        });
+                      },
+                      icon: const Icon(Icons.filter_alt_off),
+                      label: const Text('Clear Filters'),
+                    ),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 12),
             Text(
@@ -1160,7 +1269,8 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                       ),
                     )
                   : SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
+                      child: HorizontalScrollTable(
+                      minWidth: 1000,
                       child: DataTable(
                         columnSpacing: 16,
                         headingRowColor: WidgetStateProperty.all(
@@ -1281,6 +1391,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                             ],
                           );
                         }).toList(),
+                      ),
                       ),
                     ),
             ),

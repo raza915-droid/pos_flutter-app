@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Brand {
   final String id;
@@ -25,21 +25,15 @@ class Brand {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'description': description,
-      };
-
-  factory Brand.fromJson(Map<String, dynamic> json) => Brand(
-        id: json['id'] as String,
-        name: json['name'] as String,
-        description: json['description'] as String,
+  factory Brand.fromApi(Map<String, dynamic> json) => Brand(
+        id: json['BrandID'].toString(),
+        name: (json['BrandName'] ?? '') as String,
+        description: (json['Description'] ?? '') as String,
       );
 }
 
 class BrandPage extends StatefulWidget {
-  const BrandPage({Key? key}) : super(key: key);
+  const BrandPage({super.key});
 
   @override
   State<BrandPage> createState() => _BrandPageState();
@@ -55,10 +49,7 @@ class _BrandPageState extends State<BrandPage> {
   final ScrollController _verticalScrollController = ScrollController();
   final ScrollController _horizontalScrollController = ScrollController();
   Brand? _editingBrand;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _brandsStorageKey = 'brands';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -67,39 +58,21 @@ class _BrandPageState extends State<BrandPage> {
   }
 
   Future<void> _loadBrands() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_brandsStorageKey);
-    final loadedBrands = await _persistenceService.loadList<Brand>(
-      scopedKey,
-      (json) => Brand.fromJson(json),
-    );
-
-    final isLegacySeedData = loadedBrands.length == 3 &&
-        loadedBrands.any((b) => b.id == '1' && b.name == 'Samsung') &&
-        loadedBrands.any((b) => b.id == '2' && b.name == 'Apple') &&
-        loadedBrands.any((b) => b.id == '3' && b.name == 'Sony');
-
-    if (isLegacySeedData) {
-      await _persistenceService.clearKey(scopedKey);
+    try {
+      final data = await _apiClient.get('/brands');
+      final loadedBrands = (data as List)
+          .map((json) => Brand.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        brands = loadedBrands;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load brands: ${e.message}')),
+      );
     }
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      brands = isLegacySeedData ? [] : loadedBrands;
-    });
-  }
-
-  Future<void> _saveBrands() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_brandsStorageKey);
-    await _persistenceService.saveList<Brand>(
-      scopedKey,
-      brands,
-      (brand) => brand.toJson(),
-    );
   }
 
   @override
@@ -137,7 +110,7 @@ class _BrandPageState extends State<BrandPage> {
       builder: (context) => AlertDialog(
         title: const Text('Import Brands'),
         content: SizedBox(
-          width: 520,
+          width: Responsive.dialogWidth(context, 520),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -184,6 +157,7 @@ class _BrandPageState extends State<BrandPage> {
               final existingNames = brands
                   .map((brand) => brand.name.trim().toLowerCase())
                   .toSet();
+              final toImport = <Map<String, String>>[];
 
               for (final line in lines) {
                 final parts = line.split('|');
@@ -200,28 +174,31 @@ class _BrandPageState extends State<BrandPage> {
                   continue;
                 }
 
-                brands.add(
-                  Brand(
-                    id: DateTime.now().microsecondsSinceEpoch.toString() +
-                        importedCount.toString(),
-                    name: name,
-                    description: description,
-                  ),
-                );
+                toImport.add({'name': name, 'description': description});
                 existingNames.add(normalizedName);
-                importedCount++;
               }
 
-              if (importedCount == 0) {
+              if (toImport.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('No new brands were imported')),
                 );
                 return;
               }
 
-              setState(() {});
-              await _saveBrands();
-              if (!mounted) {
+              for (final entry in toImport) {
+                try {
+                  await _apiClient.post('/brands', body: {
+                    'BrandName': entry['name'],
+                    'Description': entry['description'],
+                  });
+                  importedCount++;
+                } on ApiException catch (_) {
+                  // Skip brands that failed to import; continue with the rest.
+                }
+              }
+
+              await _loadBrands();
+              if (!context.mounted) {
                 return;
               }
               Navigator.pop(context);
@@ -289,41 +266,41 @@ class _BrandPageState extends State<BrandPage> {
                 return;
               }
 
-              if (isEdit && _editingBrand != null) {
-                final index = brands.indexWhere(
-                  (brand) => brand.id == _editingBrand!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    brands[index] = _editingBrand!.copyWith(
-                      name: _nameController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
-                  });
-                  await _saveBrands();
+              final name = _nameController.text.trim();
+              final description = _descriptionController.text.trim();
+
+              try {
+                if (isEdit && _editingBrand != null) {
+                  await _apiClient.put(
+                    '/brands/${_editingBrand!.id}',
+                    body: {'BrandName': name, 'Description': description},
+                  );
+                  await _loadBrands();
                   if (!context.mounted) {
                     return;
                   }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Brand updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post('/brands',
+                      body: {'BrandName': name, 'Description': description});
+                  await _loadBrands();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Brand added successfully')),
+                  );
                 }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Brand updated successfully')),
-                );
-              } else {
-                final newBrand = Brand(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
-                setState(() {
-                  brands.add(newBrand);
-                });
-                await _saveBrands();
+              } on ApiException catch (e) {
                 if (!context.mounted) {
                   return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Brand added successfully')),
+                  SnackBar(content: Text('Failed to save brand: ${e.message}')),
                 );
+                return;
               }
 
               if (!context.mounted) {
@@ -353,10 +330,18 @@ class _BrandPageState extends State<BrandPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                brands.removeWhere((b) => b.id == brand.id);
-              });
-              await _saveBrands();
+              try {
+                await _apiClient.delete('/brands/${brand.id}');
+                await _loadBrands();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Failed to delete brand: ${e.message}')),
+                );
+                return;
+              }
               if (!context.mounted) {
                 return;
               }
@@ -382,12 +367,15 @@ class _BrandPageState extends State<BrandPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Brand Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 10,
               children: [
                 const Text(
                   'Brands',

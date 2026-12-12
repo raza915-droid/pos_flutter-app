@@ -2,51 +2,65 @@ import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:pos_flutter_app/pages/account_management_page.dart' show Account;
 import 'package:pos_flutter_app/pages/product_catalog_page.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import '../services/auth_service.dart';
 
 enum SaleReturnMode { newReturn, history }
 
 class SaleReturnItem {
-  final String productName;
   final String storeName;
+  final String productId;
+  final String productName;
   final int qty;
   final double rate;
+  final double discountPercent;
+  final double discountAmount;
   final double amount;
+  final double purchasePrice; // Added field
 
   const SaleReturnItem({
+    required this.storeName,
+    this.productId = '',
     required this.productName,
-    this.storeName = '',
     required this.qty,
     required this.rate,
+    this.discountPercent = 0.0,
+    this.discountAmount = 0.0,
     required this.amount,
+    this.purchasePrice = 0.0, // Added field
   });
 
-  Map<String, dynamic> toJson() => {
-        'productName': productName,
+  Map<String, dynamic> toApiJson() => {
         'storeName': storeName,
+        'productId': productId,
         'qty': qty,
         'rate': rate,
+        'discountPercent': discountPercent,
+        'discountAmount': discountAmount,
         'amount': amount,
+        'PPrice': purchasePrice, // Send to backend
       };
 
-  factory SaleReturnItem.fromJson(Map<String, dynamic> json) => SaleReturnItem(
-        productName: (json['productName'] ?? '').toString(),
-        storeName: (json['storeName'] ?? '').toString(),
-        qty: (json['qty'] is num)
-            ? (json['qty'] as num).toInt()
-            : int.tryParse((json['qty'] ?? '0').toString()) ?? 0,
-        rate: (json['rate'] is num)
-            ? (json['rate'] as num).toDouble()
-            : double.tryParse((json['rate'] ?? '0').toString()) ?? 0,
-        amount: (json['amount'] is num)
-            ? (json['amount'] as num).toDouble()
-            : double.tryParse((json['amount'] ?? '0').toString()) ?? 0,
-      );
+  factory SaleReturnItem.fromApi(Map<String, dynamic> json) {
+    return SaleReturnItem(
+      storeName: (json['StoreName'] ?? json['storeName'] ?? '').toString(),
+      productId: (json['ProductID'] ?? json['productId'] ?? '').toString(),
+      productName: (json['ProductName'] ?? json['productName'] ?? '').toString(),
+      qty: _toInt(json['Qty'] ?? json['qty']),
+      rate: _toDouble(json['PricePerUnit'] ?? json['rate']),
+      discountPercent: _toDouble(json['DiscountPercent'] ?? json['discountPercent']),
+      discountAmount: _toDouble(json['Discount'] ?? json['discountAmount']),
+      amount: _toDouble(json['Amount'] ?? json['amount']),
+      purchasePrice: _toDouble(json['PPrice'] ?? json['purchasePrice']),
+    );
+  }
 }
 
 class SaleReturnVoucher {
+  final String id;
+  final String acctId;
   final String voucherNo;
   final DateTime date;
   final String customerName;
@@ -55,6 +69,8 @@ class SaleReturnVoucher {
   final bool isPosted;
 
   const SaleReturnVoucher({
+    this.id = '',
+    this.acctId = '',
     required this.voucherNo,
     required this.date,
     required this.customerName,
@@ -66,31 +82,36 @@ class SaleReturnVoucher {
   double get totalAmount =>
       items.fold<double>(0, (sum, item) => sum + item.amount);
 
-  Map<String, dynamic> toJson() => {
+  /// Sale Return is posted to the same /api/invoices endpoint as Sale, with
+  /// dtcr='DT' telling the backend to restock items and credit the customer
+  /// instead of the other way around.
+  Map<String, dynamic> toApiBody() => {
         'voucherNo': voucherNo,
+        'acctId': acctId,
         'date': date.toIso8601String(),
-        'customerName': customerName,
-        'reason': reason,
-        'items': items.map((item) => item.toJson()).toList(),
-        'isPosted': isPosted,
+        'notes': reason,
+        'discount': 0,
+        'cashReceived': 0,
+        'dtcr': 'DT',
+        'items': items.map((item) => item.toApiJson()).toList(),
       };
 
-  factory SaleReturnVoucher.fromJson(Map<String, dynamic> json) {
+  factory SaleReturnVoucher.fromApi(Map<String, dynamic> json) {
     final rawItems = json['items'];
     return SaleReturnVoucher(
+      id: (json['id'] ?? '').toString(),
+      acctId: (json['acctId'] ?? '').toString(),
       voucherNo: (json['voucherNo'] ?? '').toString(),
       date:
           DateTime.tryParse((json['date'] ?? '').toString()) ?? DateTime.now(),
       customerName: (json['customerName'] ?? '').toString(),
-      reason: (json['reason'] ?? '').toString(),
-      // Returns saved before posting existed already had their stock applied
-      // at save time, so treat a missing flag as posted.
-      isPosted: json.containsKey('isPosted') ? json['isPosted'] == true : true,
+      reason: (json['notes'] ?? '').toString(),
+      isPosted: json['isPosted'] == true,
       items: rawItems is List
           ? rawItems
               .whereType<Map>()
               .map((item) =>
-                  SaleReturnItem.fromJson(Map<String, dynamic>.from(item)))
+                  SaleReturnItem.fromApi(Map<String, dynamic>.from(item)))
               .toList()
           : const [],
     );
@@ -98,19 +119,14 @@ class SaleReturnVoucher {
 }
 
 class SaleReturnPage extends StatefulWidget {
-  const SaleReturnPage({Key? key}) : super(key: key);
+  const SaleReturnPage({super.key});
 
   @override
   State<SaleReturnPage> createState() => _SaleReturnPageState();
 }
 
 class _SaleReturnPageState extends State<SaleReturnPage> {
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _accountsStorageKey = 'accounts';
-  static const String _productsStorageKey = 'products';
-  static const String _vouchersStorageKey = 'sale_return_vouchers';
+  final ApiClient _apiClient = ApiClient();
 
   SaleReturnMode _mode = SaleReturnMode.newReturn;
 
@@ -136,6 +152,7 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
 
   List<Product> _products = [];
   List<Map<String, dynamic>> _accounts = [];
+  List<Map<String, dynamic>> _storesData = [];
   final List<SaleReturnItem> _lineItems = [];
   final List<SaleReturnVoucher> _vouchers = [];
   String? _selectedCustomer;
@@ -143,11 +160,15 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
   String? _selectedStore;
   int _voucherSeed = 1;
 
-  static const List<String> _storeOptions = [
-    'Main Store',
-    'Warehouse',
-    'Front Counter',
-  ];
+  // Stores come from Store Management (business-scoped persistence), not a
+  // hardcoded list, so the dropdown reflects whatever stores the user set up.
+  List<String> get _storeOptions {
+    return _storesData
+        .map((item) => (item['name'] as String?)?.trim() ?? '')
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .toList();
+  }
 
   List<String> get _customerNames {
     return _accounts
@@ -160,6 +181,7 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
   @override
   void initState() {
     super.initState();
+    _loadStores();
     _loadAccounts();
     _loadProducts();
     _loadVouchers();
@@ -217,33 +239,74 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
     _amountController.text = amount.toStringAsFixed(2);
   }
 
-  Future<void> _loadAccounts() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_accountsStorageKey);
-    final loadedAccounts =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      scopedKey,
-      (json) => json,
-    );
-    final accounts = loadedAccounts.isEmpty && scopedKey != _accountsStorageKey
-        ? await _persistenceService.loadList<Map<String, dynamic>>(
-            _accountsStorageKey,
-            (json) => json,
-          )
-        : loadedAccounts;
+  Future<void> _loadStores() async {
+    try {
+      final data = await _apiClient.get('/stores');
+      final loadedStores = (data as List)
+          .map((json) => Map<String, dynamic>.from(json as Map))
+          .map((json) => {
+                'id': (json['StoreID'] ?? '').toString(),
+                'name': (json['Name'] ?? '').toString(),
+                'location': (json['Location'] ?? '').toString(),
+              })
+          .toList();
 
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _accounts = accounts;
-      if (_selectedCustomer != null &&
-          !_customerNames.contains(_selectedCustomer)) {
-        _selectedCustomer = null;
-        _addressController.clear();
-        _phoneController.clear();
+      if (!mounted) {
+        return;
       }
-    });
+
+      setState(() {
+        _storesData = loadedStores;
+      final defaultId = AuthService().defaultStoreId;
+if (defaultId != null) {
+  Map<String, dynamic>? match;
+  for (final s in _storesData) {
+    if (s['id'] == defaultId) {
+      match = s;
+      break;
+    }
+  }
+  _selectedStore = match != null ? (match['name'] as String?) : null;
+} else {
+  _selectedStore = null;
+}
+
+      });
+    } catch (_) {
+      // Stores are a best-effort dropdown; keep going even if this fails.
+    }
+  }
+
+  Future<void> _loadAccounts() async {
+    try {
+      final data = await _apiClient.get('/accounts');
+      final accounts = (data as List)
+          .map((json) =>
+              Account.fromApi(Map<String, dynamic>.from(json as Map)))
+          .map((account) => <String, dynamic>{
+                'id': account.id,
+                'accountName': account.accountName,
+                'address': account.address,
+                'phoneNo': account.phoneNo,
+                'mobileNo': account.mobileNo,
+              })
+          .toList();
+
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _accounts = accounts;
+        if (_selectedCustomer != null &&
+            !_customerNames.contains(_selectedCustomer)) {
+          _selectedCustomer = null;
+          _addressController.clear();
+          _phoneController.clear();
+        }
+      });
+    } on ApiException catch (_) {
+      // Keep whatever accounts are already loaded if the API call fails.
+    }
   }
 
   Map<String, dynamic>? _findAccount(String name) {
@@ -267,28 +330,36 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
   }
 
   Future<void> _loadProducts() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_productsStorageKey);
-    final products = await _persistenceService.loadList<Product>(
-      scopedKey,
-      (json) => Product.fromJson(json),
-    );
-
-    if (!mounted) {
-      return;
+    try {
+      final data = await _apiClient.get('/products');
+      final loadedProducts = (data as List)
+          .map((json) =>
+              Product.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _products = loadedProducts;
+      });
+    } on ApiException catch (_) {
+      // Keep whatever products are already loaded if the API call fails.
     }
-    setState(() {
-      _products = products;
-    });
   }
 
   Future<void> _loadVouchers() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_vouchersStorageKey);
-    final vouchers = await _persistenceService.loadList<SaleReturnVoucher>(
-      scopedKey,
-      (json) => SaleReturnVoucher.fromJson(json),
-    );
+    List<SaleReturnVoucher> vouchers = [];
+    try {
+      final data = await _apiClient.get('/invoices', query: {'dtcr': 'DT'});
+      vouchers = (data as List)
+          .map((json) => SaleReturnVoucher.fromApi(
+              Map<String, dynamic>.from(json as Map)))
+          .toList();
+    } on ApiException catch (e) {
+      if (mounted) {
+        _showSnack('Failed to load sale returns: ${e.message}');
+      }
+    }
 
     var maxNo = 0;
     for (final voucher in vouchers) {
@@ -312,16 +383,6 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
     });
   }
 
-  Future<void> _saveVouchers() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_vouchersStorageKey);
-    await _persistenceService.saveList<SaleReturnVoucher>(
-      scopedKey,
-      _vouchers,
-      (voucher) => voucher.toJson(),
-    );
-  }
-
   Product? _findProduct(String name) {
     for (final product in _products) {
       if (product.productName.trim() == name.trim()) {
@@ -342,11 +403,24 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       }
     });
   }
+void _removeLine(int index) {
+    setState(() {
+      _lineItems.removeAt(index);
+    });
+  }
 
-  void _addLine() {
+ void _addLine() {
     final productName = _selectedProduct?.trim() ?? '';
     final qty = _parseInt(_qtyController.text);
     final rate = _parseDouble(_rateController.text);
+    
+    // 👇 Get the product to extract the purchase price
+    final product = _findProduct(productName);
+    final purchasePrice = product?.purchasePrice ?? 0.0; 
+
+    final discountPercent = _parseDouble(_discountPercentController.text);
+    final discountAmount = _parseDouble(_discountAmountController.text);
+    final amount = (qty * rate) - discountAmount;
 
     if (_selectedStore == null ||
         productName.isEmpty ||
@@ -360,13 +434,18 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
     setState(() {
       _lineItems.add(
         SaleReturnItem(
+          productId: product?.id ?? '',
           productName: productName,
           storeName: _selectedStore ?? '',
           qty: qty,
-          rate: rate,
-          amount: _parseDouble(_amountController.text),
+          rate: rate, // 👈 Make sure this is here
+          discountPercent: discountPercent,
+          discountAmount: discountAmount,
+          amount: amount.toDouble(),
+          purchasePrice: purchasePrice, // 👈 Pass it here
         ),
       );
+
       _selectedProduct = null;
       _qtyController.text = '0';
       _rateController.text = '0';
@@ -375,11 +454,6 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
     });
   }
 
-  void _removeLine(int index) {
-    setState(() {
-      _lineItems.removeAt(index);
-    });
-  }
 
   void _startNewReturn() {
     setState(() {
@@ -411,7 +485,14 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       return;
     }
 
+    final acctId = (_findAccount(customerName)?['id'] ?? '').toString();
+    if (acctId.isEmpty) {
+      _showSnack('Could not find an account ID for this customer.');
+      return;
+    }
+
     final voucher = SaleReturnVoucher(
+      acctId: acctId,
       voucherNo: 'SR-${_voucherSeed.toString().padLeft(4, '0')}',
       date: DateTime.now(),
       customerName: customerName,
@@ -419,19 +500,20 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       items: List<SaleReturnItem>.from(_lineItems),
     );
 
-    // Stock is not adjusted here: returned items go back into stock when the
-    // return is posted from the Day Book (see _postSaleReturnEntry in
-    // reports_page.dart).
-    setState(() {
-      _vouchers.insert(0, voucher);
-      _voucherSeed += 1;
-    });
-    await _saveVouchers();
+    try {
+      await _apiClient.post('/invoices', body: voucher.toApiBody());
+    } on ApiException catch (e) {
+      _showSnack('Failed to save sale return: ${e.message}');
+      return;
+    }
+
+    _voucherSeed += 1;
+    await _loadVouchers();
 
     if (!mounted) {
       return;
     }
-    _showSnack('Sale return saved. Post it from the Day Book to restore stock.');
+    _showSnack('Sale return saved and stock restored.');
     _startNewReturn();
     setState(() {
       _mode = SaleReturnMode.history;
@@ -444,9 +526,7 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       builder: (context) => AlertDialog(
         title: const Text('Delete sale return?'),
         content: Text(
-          voucher.isPosted
-              ? 'Return ${voucher.voucherNo} will be removed and its posted stock reversed.'
-              : 'Return ${voucher.voucherNo} will be removed.',
+          'Return ${voucher.voucherNo} will be removed and its stock/balance effect reversed.',
         ),
         actions: [
           TextButton(
@@ -467,20 +547,19 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       return;
     }
 
-    // Undo the stock that was put back when this return was posted.
-    if (voucher.isPosted) {
-      for (final item in voucher.items) {
-        await _businessContextService.updateProductStock(
-          productName: item.productName,
-          qtyDelta: -item.qty,
-        );
-      }
+    if (voucher.id.isEmpty) {
+      _showSnack('Cannot delete: this return has no ID.');
+      return;
     }
 
-    setState(() {
-      _vouchers.removeWhere((item) => item.voucherNo == voucher.voucherNo);
-    });
-    await _saveVouchers();
+    try {
+      await _apiClient.delete('/invoices/${voucher.id}');
+    } on ApiException catch (e) {
+      _showSnack('Failed to delete sale return: ${e.message}');
+      return;
+    }
+
+    await _loadVouchers();
 
     if (!mounted) {
       return;
@@ -561,33 +640,44 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: const [
-                    Text(
-                      'Sale Return',
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xff2d3d57),
-                      ),
-                    ),
-                    SizedBox(height: 2),
-                    Text(
-                      'Record returned items and restock them.',
-                      style: TextStyle(fontSize: 12, color: Color(0xff5d6778)),
-                    ),
-                  ],
+          LayoutBuilder(builder: (context, constraints) {
+            final titleColumn = Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: const [
+                Text(
+                  'Sale Return',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xff2d3d57),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 16),
-              _buildModeToggle(),
-            ],
-          ),
+                SizedBox(height: 2),
+                Text(
+                  'Record returned items and restock them.',
+                  style: TextStyle(fontSize: 12, color: Color(0xff5d6778)),
+                ),
+              ],
+            );
+            if (constraints.maxWidth < 560) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  titleColumn,
+                  const SizedBox(height: 8),
+                  _buildModeToggle(),
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: titleColumn),
+                const SizedBox(width: 16),
+                Flexible(child: _buildModeToggle()),
+              ],
+            );
+          }),
           const SizedBox(height: 10),
           Expanded(
             child: _mode == SaleReturnMode.newReturn
@@ -676,11 +766,12 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
       ),
       child: Padding(
         padding: const EdgeInsets.all(10),
-        child: Column(
+        child: LayoutBuilder(builder: (context, constraints) {
+          final compact = constraints.maxWidth < _wideFormMinWidth;
+          final content = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            _ResponsiveRow(
               children: [
                 SizedBox(
                   width: 150,
@@ -716,8 +807,7 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
               ],
             ),
             const SizedBox(height: 8),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            _ResponsiveRow(
               children: [
                 Expanded(
                   child: _labeledDropdown(
@@ -760,14 +850,15 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
               ],
             ),
             const SizedBox(height: 8),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            _ResponsiveRow(
               children: [
                 Expanded(
                   child: _labeledDropdown(
                     label: 'STORE',
                     value: _selectedStore,
                     items: _storeOptions,
+                    hintText:
+                        _storeOptions.isEmpty ? 'No stores found' : 'Select Store',
                     onChanged: (value) =>
                         setState(() => _selectedStore = value),
                   ),
@@ -857,8 +948,9 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
               ],
             ),
             const SizedBox(height: 10),
-            Expanded(
-              child: _sectionPanel(
+            _slot(
+              compact,
+              _sectionPanel(
                 title: 'Returned Items',
                 child: _lineItems.isEmpty
                     ? Container(
@@ -888,7 +980,16 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
                           ],
                         ),
                       )
-                    : Column(
+                    : LayoutBuilder(builder: (context, tableConstraints) {
+                        final tableWidth = tableConstraints.maxWidth > 560
+                            ? tableConstraints.maxWidth
+                            : 560.0;
+                        return SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          primary: false,
+                          child: SizedBox(
+                            width: tableWidth,
+                            child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Container(
@@ -993,12 +1094,15 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
                             ),
                           ),
                         ],
-                      ),
+                            ),
+                          ),
+                        );
+                      }),
               ),
             ),
             const SizedBox(height: 10),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            _footerRow(
+              compact,
               children: [
                 Expanded(
                   flex: 2,
@@ -1074,8 +1178,41 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
               ],
             ),
           ],
-        ),
+          );
+          return compact ? SingleChildScrollView(child: content) : content;
+        }),
       ),
+    );
+  }
+
+  static const double _wideFormMinWidth = 960;
+
+  Widget _slot(bool compact, Widget child) =>
+      compact ? SizedBox(height: 320, child: child) : Expanded(child: child);
+
+  Widget _footerRow(bool compact, {required List<Widget> children}) {
+    if (!compact) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: children,
+      );
+    }
+    final parts = <Widget>[];
+    for (final child in children) {
+      if (child is Expanded) {
+        parts.add(child.child);
+      } else if (child is SizedBox && child.child != null) {
+        parts.add(child.child!);
+      }
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < parts.length; i++) ...[
+          if (i > 0) const SizedBox(height: 12),
+          parts[i],
+        ],
+      ],
     );
   }
 
@@ -1266,7 +1403,10 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
               hint: Text(hintText ?? 'Select $label'),
               items: items
                   .map((item) =>
-                      DropdownMenuItem(value: item, child: Text(item)))
+                      DropdownMenuItem(
+                          value: item,
+                          child: Text(item,
+                              overflow: TextOverflow.ellipsis, maxLines: 1)))
                   .toList(),
               onChanged: onChanged,
             ),
@@ -1310,31 +1450,35 @@ class _SaleReturnPageState extends State<SaleReturnPage> {
     return Row(
       children: [
         Expanded(
+          flex: 2,
           child:
               Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
         ),
         const SizedBox(width: 8),
-        SizedBox(
-          width: 140,
-          child: editableController == null
-              ? Container(
-                  height: 32,
-                  alignment: Alignment.centerLeft,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xfffee2e2),
-                    border: Border.all(color: const Color(0xfffecaca)),
-                    borderRadius: BorderRadius.circular(3),
+        Flexible(
+          flex: 3,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 140),
+            child: editableController == null
+                ? Container(
+                    height: 32,
+                    alignment: Alignment.centerLeft,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xfffee2e2),
+                      border: Border.all(color: const Color(0xfffecaca)),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(value.toStringAsFixed(2),
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                  )
+                : TextFormField(
+                    controller: editableController,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: _baseInputDecoration(hintText: '0'),
                   ),
-                  child: Text(value.toStringAsFixed(2),
-                      style: const TextStyle(fontWeight: FontWeight.w700)),
-                )
-              : TextFormField(
-                  controller: editableController,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  decoration: _baseInputDecoration(hintText: '0'),
-                ),
+          ),
         ),
       ],
     );
@@ -1410,4 +1554,64 @@ class _FooterActionButton extends StatelessWidget {
       label: Text(label),
     );
   }
+}
+
+/// Lays out form fields in one row when there is room, otherwise wraps them
+/// into a grid. Children use the same SizedBox/Expanded shapes as a Row.
+class _ResponsiveRow extends StatelessWidget {
+  final List<Widget> children;
+
+  const _ResponsiveRow({required this.children});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, constraints) {
+      final available = constraints.maxWidth;
+      if (available >= _SaleReturnPageState._wideFormMinWidth) {
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: children,
+        );
+      }
+      const gap = 8.0;
+      final columns = available >= 600 ? 3 : 2;
+      final cellWidth = (available - gap * (columns - 1)) / columns;
+      final cells = <Widget>[];
+      for (final child in children) {
+        if (child is Expanded) {
+          final full = child.flex > 1 && columns == 2;
+          cells.add(SizedBox(width: full ? available : cellWidth, child: child.child));
+        } else if (child is SizedBox && child.child != null) {
+          cells.add(SizedBox(
+            width: cellWidth,
+            height: child.height,
+            child: child.child,
+          ));
+        }
+      }
+      return Wrap(
+        spacing: gap,
+        runSpacing: gap,
+        crossAxisAlignment: WrapCrossAlignment.end,
+        children: cells,
+      );
+    });
+  }
+}
+
+double _toDouble(dynamic value) {
+  if (value is num) {
+    if (value.isNaN || value.isInfinite) return 0.0;
+    return value.toDouble();
+  }
+  final parsed = double.tryParse((value ?? '0').toString());
+  if (parsed == null || parsed.isNaN || parsed.isInfinite) return 0.0;
+  return parsed;
+}
+
+int _toInt(dynamic value) {
+  if (value is num) {
+    return value.toInt();
+  }
+  return int.tryParse((value ?? '0').toString()) ?? 0;
 }

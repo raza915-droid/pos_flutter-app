@@ -4,6 +4,7 @@ import 'package:pos_flutter_app/pages/account_management_page.dart';
 import 'package:pos_flutter_app/pages/business_management_page.dart';
 import 'package:pos_flutter_app/pages/product_page.dart';
 import 'package:pos_flutter_app/pages/store_management_page.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 import 'package:pos_flutter_app/widgets/menu_header.dart';
 
 enum ManagementSubmenu {
@@ -20,10 +21,10 @@ class ManagementPage extends StatefulWidget {
   final ValueChanged<ManagementSubmenu>? onSubmenuChanged;
 
   const ManagementPage({
-    Key? key,
+    super.key,
     this.initialSubmenu = ManagementSubmenu.user,
     this.onSubmenuChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<ManagementPage> createState() => _ManagementPageState();
@@ -134,17 +135,21 @@ class _ManagementPageState extends State<ManagementPage> {
         MenuHeader(section: MenuSection.management),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.all(16.0),
+            padding: Responsive.pagePadding(context),
             child: Column(
               children: [
                 Row(
                   children: [
-                    Text(
-                      _submenuTitle(_selectedSubmenu),
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xff2f3340),
+                    Expanded(
+                      child: Text(
+                        _submenuTitle(_selectedSubmenu),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xff2f3340),
+                        ),
                       ),
                     ),
                   ],

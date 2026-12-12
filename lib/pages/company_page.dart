@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Company {
   final String id;
@@ -21,19 +21,14 @@ class Company {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-      };
-
-  factory Company.fromJson(Map<String, dynamic> json) => Company(
-        id: json['id'] as String,
-        name: json['name'] as String,
+  factory Company.fromApi(Map<String, dynamic> json) => Company(
+        id: json['CompanyID'].toString(),
+        name: (json['CompanyName'] ?? '') as String,
       );
 }
 
 class CompanyPage extends StatefulWidget {
-  const CompanyPage({Key? key}) : super(key: key);
+  const CompanyPage({super.key});
 
   @override
   State<CompanyPage> createState() => _CompanyPageState();
@@ -48,10 +43,7 @@ class _CompanyPageState extends State<CompanyPage> {
   final ScrollController _verticalScrollController = ScrollController();
   final ScrollController _horizontalScrollController = ScrollController();
   Company? _editingCompany;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _companiesStorageKey = 'companies';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -60,41 +52,22 @@ class _CompanyPageState extends State<CompanyPage> {
   }
 
   Future<void> _loadCompanies() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_companiesStorageKey);
-    final loadedCompanies = await _persistenceService.loadList<Company>(
-      scopedKey,
-      (json) => Company.fromJson(json),
-    );
-
-    final isLegacySeedData = loadedCompanies.length == 3 &&
-        loadedCompanies
-            .any((c) => c.id == '1' && c.name == 'Tech Solutions Inc.') &&
-        loadedCompanies
-            .any((c) => c.id == '2' && c.name == 'Global Enterprises Ltd.') &&
-        loadedCompanies.any((c) => c.id == '3' && c.name == 'Innovation Group');
-
-    if (isLegacySeedData) {
-      await _persistenceService.clearKey(scopedKey);
+    try {
+      final data = await _apiClient.get('/companies');
+      final loadedCompanies = (data as List)
+          .map((json) =>
+              Company.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        companies = loadedCompanies;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load companies: ${e.message}')),
+      );
     }
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      companies = isLegacySeedData ? [] : loadedCompanies;
-    });
-  }
-
-  Future<void> _saveCompanies() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_companiesStorageKey);
-    await _persistenceService.saveList<Company>(
-      scopedKey,
-      companies,
-      (company) => company.toJson(),
-    );
   }
 
   @override
@@ -129,7 +102,7 @@ class _CompanyPageState extends State<CompanyPage> {
       builder: (context) => AlertDialog(
         title: const Text('Import Companies'),
         content: SizedBox(
-          width: 520,
+          width: Responsive.dialogWidth(context, 520),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -170,10 +143,10 @@ class _CompanyPageState extends State<CompanyPage> {
                 return;
               }
 
-              var importedCount = 0;
               final existingNames = companies
                   .map((company) => company.name.trim().toLowerCase())
                   .toSet();
+              final namesToImport = <String>[];
 
               for (final line in lines) {
                 final name = line.contains('|')
@@ -189,18 +162,11 @@ class _CompanyPageState extends State<CompanyPage> {
                   continue;
                 }
 
-                companies.add(
-                  Company(
-                    id: DateTime.now().microsecondsSinceEpoch.toString() +
-                        importedCount.toString(),
-                    name: name,
-                  ),
-                );
+                namesToImport.add(name);
                 existingNames.add(normalizedName);
-                importedCount++;
               }
 
-              if (importedCount == 0) {
+              if (namesToImport.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
                       content: Text('No new companies were imported')),
@@ -208,9 +174,19 @@ class _CompanyPageState extends State<CompanyPage> {
                 return;
               }
 
-              setState(() {});
-              await _saveCompanies();
-              if (!mounted) {
+              var importedCount = 0;
+              for (final name in namesToImport) {
+                try {
+                  await _apiClient
+                      .post('/companies', body: {'CompanyName': name});
+                  importedCount++;
+                } on ApiException catch (_) {
+                  // Skip names that failed to import; continue with the rest.
+                }
+              }
+
+              await _loadCompanies();
+              if (!context.mounted) {
                 return;
               }
               Navigator.pop(context);
@@ -260,46 +236,47 @@ class _CompanyPageState extends State<CompanyPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              if (_nameController.text.trim().isEmpty) {
+              final name = _nameController.text.trim();
+              if (name.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Please enter a company name')),
                 );
                 return;
               }
 
-              if (isEdit && _editingCompany != null) {
-                final index = companies.indexWhere(
-                  (company) => company.id == _editingCompany!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    companies[index] = _editingCompany!.copyWith(
-                      name: _nameController.text.trim(),
-                    );
-                  });
-                  await _saveCompanies();
+              try {
+                if (isEdit && _editingCompany != null) {
+                  await _apiClient.put(
+                    '/companies/${_editingCompany!.id}',
+                    body: {'CompanyName': name},
+                  );
+                  await _loadCompanies();
                   if (!context.mounted) {
                     return;
                   }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                        content: Text('Company updated successfully')),
+                  );
+                } else {
+                  await _apiClient
+                      .post('/companies', body: {'CompanyName': name});
+                  await _loadCompanies();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Company added successfully')),
+                  );
                 }
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Company updated successfully')),
-                );
-              } else {
-                final newCompany = Company(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                );
-                setState(() {
-                  companies.add(newCompany);
-                });
-                await _saveCompanies();
+              } on ApiException catch (e) {
                 if (!context.mounted) {
                   return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Company added successfully')),
+                  SnackBar(content: Text('Failed to save company: ${e.message}')),
                 );
+                return;
               }
 
               if (!context.mounted) {
@@ -329,10 +306,19 @@ class _CompanyPageState extends State<CompanyPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                companies.removeWhere((c) => c.id == company.id);
-              });
-              await _saveCompanies();
+              try {
+                await _apiClient.delete('/companies/${company.id}');
+                await _loadCompanies();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                      content: Text('Failed to delete company: ${e.message}')),
+                );
+                return;
+              }
               if (!context.mounted) {
                 return;
               }
@@ -358,12 +344,15 @@ class _CompanyPageState extends State<CompanyPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Company Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 10,
               children: [
                 const Text(
                   'Companies',

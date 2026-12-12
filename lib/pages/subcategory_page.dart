@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Subcategory {
   final String id;
@@ -25,38 +25,29 @@ class Subcategory {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'description': description,
-      };
-
-  factory Subcategory.fromJson(Map<String, dynamic> json) => Subcategory(
-        id: json['id'] as String,
-        name: json['name'] as String,
-        description: json['description'] as String,
+  factory Subcategory.fromApi(Map<String, dynamic> json) => Subcategory(
+        id: json['SubcategoryID'].toString(),
+        name: (json['SubcategoryName'] ?? '') as String,
+        description: (json['Description'] ?? '') as String,
       );
 }
 
 class SubcategoryPage extends StatefulWidget {
-  const SubcategoryPage({Key? key}) : super(key: key);
+  const SubcategoryPage({super.key});
 
   @override
   State<SubcategoryPage> createState() => _SubcategoryPageState();
 }
 
 class _SubcategoryPageState extends State<SubcategoryPage> {
-  late List<Subcategory> subcategories;
+  List<Subcategory> subcategories = [];
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
   final TextEditingController _importController = TextEditingController();
   Subcategory? _editingSubcategory;
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _subcategoriesStorageKey = 'subcategories';
+  final ApiClient _apiClient = ApiClient();
 
   @override
   void initState() {
@@ -65,30 +56,22 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
   }
 
   Future<void> _loadSubcategories() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_subcategoriesStorageKey);
-    final loadedSubcategories = await _persistenceService.loadList<Subcategory>(
-      scopedKey,
-      (json) => Subcategory.fromJson(json),
-    );
-
-    if (!mounted) {
-      return;
+    try {
+      final data = await _apiClient.get('/subcategories');
+      final loadedSubcategories = (data as List)
+          .map((json) =>
+              Subcategory.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        subcategories = loadedSubcategories;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load subcategories: ${e.message}')),
+      );
     }
-
-    setState(() {
-      subcategories = loadedSubcategories;
-    });
-  }
-
-  Future<void> _saveSubcategories() async {
-    final scopedKey =
-        await _businessContextService.scopedKey(_subcategoriesStorageKey);
-    await _persistenceService.saveList<Subcategory>(
-      scopedKey,
-      subcategories,
-      (subcategory) => subcategory.toJson(),
-    );
   }
 
   @override
@@ -128,7 +111,7 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
       builder: (context) => AlertDialog(
         title: const Text('Import Subcategories'),
         content: SizedBox(
-          width: 520,
+          width: Responsive.dialogWidth(context, 520),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -175,6 +158,7 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
               final existingNames = subcategories
                   .map((subcategory) => subcategory.name.trim().toLowerCase())
                   .toSet();
+              final toImport = <Map<String, String>>[];
 
               for (final line in lines) {
                 final parts = line.split('|');
@@ -191,19 +175,11 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
                   continue;
                 }
 
-                subcategories.add(
-                  Subcategory(
-                    id: DateTime.now().microsecondsSinceEpoch.toString() +
-                        importedCount.toString(),
-                    name: name,
-                    description: description,
-                  ),
-                );
+                toImport.add({'name': name, 'description': description});
                 existingNames.add(normalizedName);
-                importedCount++;
               }
 
-              if (importedCount == 0) {
+              if (toImport.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
                       content: Text('No new subcategories were imported')),
@@ -211,9 +187,20 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
                 return;
               }
 
-              setState(() {});
-              await _saveSubcategories();
-              if (!mounted) {
+              for (final entry in toImport) {
+                try {
+                  await _apiClient.post('/subcategories', body: {
+                    'SubcategoryName': entry['name'],
+                    'Description': entry['description'],
+                  });
+                  importedCount++;
+                } on ApiException catch (_) {
+                  // Skip subcategories that failed to import; continue with the rest.
+                }
+              }
+
+              await _loadSubcategories();
+              if (!context.mounted) {
                 return;
               }
               Navigator.pop(context);
@@ -274,7 +261,7 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               if (_nameController.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
@@ -283,39 +270,55 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
                 return;
               }
 
-              if (isEdit && _editingSubcategory != null) {
-                final index = subcategories.indexWhere(
-                  (sub) => sub.id == _editingSubcategory!.id,
-                );
-                if (index != -1) {
-                  setState(() {
-                    subcategories[index] = _editingSubcategory!.copyWith(
-                      name: _nameController.text.trim(),
-                      description: _descriptionController.text.trim(),
-                    );
+              final name = _nameController.text.trim();
+              final description = _descriptionController.text.trim();
+
+              try {
+                if (isEdit && _editingSubcategory != null) {
+                  await _apiClient.put(
+                    '/subcategories/${_editingSubcategory!.id}',
+                    body: {
+                      'SubcategoryName': name,
+                      'Description': description
+                    },
+                  );
+                  await _loadSubcategories();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                        content: Text('Subcategory updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post('/subcategories', body: {
+                    'SubcategoryName': name,
+                    'Description': description
                   });
-                  _saveSubcategories();
+                  await _loadSubcategories();
+                  if (!context.mounted) {
+                    return;
+                  }
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                        content: Text('Subcategory added successfully')),
+                  );
+                }
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
                 }
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                      content: Text('Subcategory updated successfully')),
+                  SnackBar(
+                      content:
+                          Text('Failed to save subcategory: ${e.message}')),
                 );
-              } else {
-                final newSubcategory = Subcategory(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: _nameController.text.trim(),
-                  description: _descriptionController.text.trim(),
-                );
-                setState(() {
-                  subcategories.add(newSubcategory);
-                });
-                _saveSubcategories();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                      content: Text('Subcategory added successfully')),
-                );
+                return;
               }
 
+              if (!context.mounted) {
+                return;
+              }
               Navigator.pop(context);
             },
             child: Text(isEdit ? 'Update' : 'Add'),
@@ -339,10 +342,24 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () {
-              setState(() {
-                subcategories.removeWhere((sub) => sub.id == subcategory.id);
-              });
+            onPressed: () async {
+              try {
+                await _apiClient.delete('/subcategories/${subcategory.id}');
+                await _loadSubcategories();
+              } on ApiException catch (e) {
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                      content:
+                          Text('Failed to delete subcategory: ${e.message}')),
+                );
+                return;
+              }
+              if (!context.mounted) {
+                return;
+              }
               Navigator.pop(context);
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -366,12 +383,15 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Subcategory Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 10,
               children: [
                 const Text(
                   'Sub Categories',
@@ -468,6 +488,7 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
                       ),
                     )
                   : SingleChildScrollView(
+                      child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: DataTable(
                         columnSpacing: 16,
@@ -538,6 +559,7 @@ class _SubcategoryPageState extends State<SubcategoryPage> {
                           );
                         }).toList(),
                       ),
+                    ),
                     ),
             ),
           ],

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 
 class Store {
   final String id;
@@ -25,32 +25,30 @@ class Store {
     );
   }
 
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'name': name,
-    'location': location,
-  };
+  Map<String, dynamic> toApiBody() => {
+        'Name': name,
+        'Location': location,
+      };
 
-  factory Store.fromJson(Map<String, dynamic> json) => Store(
-    id: (json['id'] ?? '').toString(),
-    name: (json['name'] ?? '').toString(),
-    location: (json['location'] ?? '').toString(),
-  );
+  factory Store.fromApi(Map<String, dynamic> json) => Store(
+        id: (json['StoreID'] ?? '').toString(),
+        name: (json['Name'] ?? '').toString(),
+        location: (json['Location'] ?? '').toString(),
+      );
 }
 
 class StoreManagementPage extends StatefulWidget {
-  const StoreManagementPage({Key? key}) : super(key: key);
+  const StoreManagementPage({super.key});
 
   @override
   State<StoreManagementPage> createState() => _StoreManagementPageState();
 }
 
 class _StoreManagementPageState extends State<StoreManagementPage> {
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService = BusinessContextService();
-  static const String _storesStorageKey = 'stores';
+  final ApiClient _apiClient = ApiClient();
 
   List<Store> stores = [];
+  bool _isLoading = false;
   String _searchQuery = '';
   Store? _editingStore;
 
@@ -65,28 +63,33 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
   }
 
   Future<void> _loadStores() async {
-    final scopedKey = await _businessContextService.scopedKey(_storesStorageKey);
-    final loadedStores = await _persistenceService.loadList<Store>(
-      scopedKey,
-      (json) => Store.fromJson(json),
-    );
-
-    if (!mounted) {
-      return;
-    }
-
     setState(() {
-      stores = loadedStores;
+      _isLoading = true;
     });
-  }
-
-  Future<void> _saveStores() async {
-    final scopedKey = await _businessContextService.scopedKey(_storesStorageKey);
-    await _persistenceService.saveList<Store>(
-      scopedKey,
-      stores,
-      (store) => store.toJson(),
-    );
+    try {
+      final data = await _apiClient.get('/stores');
+      final loadedStores = (data as List)
+          .map((json) => Store.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        stores = loadedStores;
+      });
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to load stores: ${e.message}')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
 
   List<Store> _getFilteredStores() {
@@ -175,48 +178,39 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
                 return;
               }
 
-              if (isEdit && _editingStore != null) {
-                final index = stores.indexWhere((s) => s.id == _editingStore!.id);
-                if (index != -1) {
-                  setState(() {
-                    stores[index] = _editingStore!.copyWith(
-                      name: name,
-                      location: location,
-                    );
-                  });
-                  await _saveStores();
-                  if (!context.mounted) {
-                    return;
-                  }
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              try {
+                if (isEdit && _editingStore != null) {
+                  await _apiClient.put(
+                    '/stores/${_editingStore!.id}',
+                    body: Store(id: _editingStore!.id, name: name, location: location)
+                        .toApiBody(),
+                  );
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Store updated successfully')),
+                  );
+                } else {
+                  await _apiClient.post(
+                    '/stores',
+                    body: Store(id: '', name: name, location: location).toApiBody(),
+                  );
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Store added successfully')),
+                  );
                 }
-
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Store updated successfully')),
+              } on ApiException catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text('Failed to save store: ${e.message}')),
                 );
-              } else {
-                final newStore = Store(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  name: name,
-                  location: location,
-                );
-
-                setState(() {
-                  stores.add(newStore);
-                });
-                await _saveStores();
-                if (!context.mounted) {
-                  return;
-                }
-
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Store added successfully')),
-                );
-              }
-
-              if (!context.mounted) {
                 return;
               }
-              Navigator.pop(context);
+
+              await _loadStores();
+              if (!mounted) {
+                return;
+              }
+              navigator.pop();
             },
             child: Text(isEdit ? 'Update' : 'Add'),
           ),
@@ -240,15 +234,22 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
           ),
           ElevatedButton(
             onPressed: () async {
-              setState(() {
-                stores.removeWhere((s) => s.id == store.id);
-              });
-              await _saveStores();
-              if (!context.mounted) {
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              try {
+                await _apiClient.delete('/stores/${store.id}');
+              } on ApiException catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text('Failed to delete store: ${e.message}')),
+                );
                 return;
               }
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
+              await _loadStores();
+              if (!mounted) {
+                return;
+              }
+              navigator.pop();
+              messenger.showSnackBar(
                 const SnackBar(content: Text('Store deleted successfully')),
               );
             },
@@ -275,7 +276,7 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Store Management')),
       body: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: Responsive.pagePadding(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -329,7 +330,9 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
             ),
             const SizedBox(height: 12),
             Expanded(
-              child: filteredStores.isEmpty
+              child: _isLoading && stores.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : filteredStores.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -361,6 +364,7 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
                       ),
                     )
                   : SingleChildScrollView(
+                      child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: DataTable(
                         columnSpacing: 16,
@@ -432,6 +436,7 @@ class _StoreManagementPageState extends State<StoreManagementPage> {
                           );
                         }).toList(),
                       ),
+                    ),
                     ),
             ),
           ],

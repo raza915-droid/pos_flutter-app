@@ -3,8 +3,11 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:pos_flutter_app/pages/business_management_page.dart';
 import 'package:pos_flutter_app/models/menu_section.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
 import 'package:pos_flutter_app/services/business_context_service.dart';
 import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/voucher_service.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
 import 'package:pos_flutter_app/widgets/menu_header.dart';
 import 'package:printing/printing.dart';
 
@@ -76,32 +79,31 @@ class VouchersPage extends StatefulWidget {
   final ValueChanged<VoucherSubmenu>? onSubmenuChanged;
 
   const VouchersPage({
-    Key? key,
+    super.key,
     this.initialSubmenu = VoucherSubmenu.cashReceipt,
     this.onSubmenuChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<VouchersPage> createState() => _VouchersPageState();
 }
 
 class _VouchersPageState extends State<VouchersPage> {
+  DateTime? _voucherFromDate;
+  DateTime? _voucherToDate;
   final DataPersistenceService _persistenceService = DataPersistenceService();
   final BusinessContextService _businessContextService = BusinessContextService();
+  final ApiClient _apiClient = ApiClient();
   static const String _voucherStorageKey = 'vouchers';
-  static const String _accountsStorageKey = 'accounts';
 
   final TextEditingController _voucherSearchController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
   final TextEditingController _amountReceivedController = TextEditingController(text: '0');
-    final TextEditingController _journalDebitDescriptionController =
-      TextEditingController();
-    final TextEditingController _journalCreditDescriptionController =
-      TextEditingController();
-    final TextEditingController _journalDebitAmountController =
-      TextEditingController(text: '0');
-    final TextEditingController _journalCreditAmountController =
-      TextEditingController(text: '0');
+  
+  final TextEditingController _journalDebitDescriptionController = TextEditingController();
+  final TextEditingController _journalCreditDescriptionController = TextEditingController();
+  final TextEditingController _journalDebitAmountController = TextEditingController(text: '0');
+  final TextEditingController _journalCreditAmountController = TextEditingController(text: '0');
 
   late VoucherSubmenu _selectedSubmenu;
   VoucherSubmenu _historyFilter = VoucherSubmenu.cashReceipt;
@@ -110,10 +112,17 @@ class _VouchersPageState extends State<VouchersPage> {
 
   DateTime _selectedDate = DateTime.now();
   String _voucherNo = '';
-  String? _selectedCustomer;
+  
+  // Cash Receipt / Paid Selection
+  String? _fromAcctType;
+  String? _toAcctType;
+  String? _fromAccount;
+  String? _toAccount;
   String _address = '';
   String _city = '';
   double _openingBalance = 0;
+  
+  // Journal Voucher Selection
   DateTime _journalDebitDate = DateTime.now();
   DateTime _journalCreditDate = DateTime.now();
   String? _journalDebitAccount;
@@ -124,6 +133,7 @@ class _VouchersPageState extends State<VouchersPage> {
   String _journalCreditCity = '';
   double _journalDebitOpeningBalance = 0;
   double _journalCreditOpeningBalance = 0;
+  
   int _currentVoucherIndex = -1;
   bool _isEditing = false;
 
@@ -164,59 +174,90 @@ class _VouchersPageState extends State<VouchersPage> {
   Future<void> _loadInitialData() async {
     await _loadAccounts();
     await _loadVouchers();
-    if (!mounted) {
-      return;
-    }
-    if (_selectedSubmenu == VoucherSubmenu.voucherList) {
-      return;
-    }
+    if (!mounted) return;
+    if (_selectedSubmenu == VoucherSubmenu.voucherList) return;
 
     _resetFormForNew();
   }
 
   Future<void> _loadAccounts() async {
-    final scopedKey = await _businessContextService.scopedKey(_accountsStorageKey);
-    final loadedAccounts = await _persistenceService.loadList<Map<String, dynamic>>(
-      scopedKey,
-      (json) => json,
-    );
-    final fallbackAccounts = loadedAccounts.isEmpty && scopedKey != _accountsStorageKey
-        ? await _persistenceService.loadList<Map<String, dynamic>>(
-            _accountsStorageKey,
-            (json) => json,
-          )
-        : loadedAccounts;
+    try {
+      final data = await _apiClient.get('/accounts');
+      
+      final accounts = (data as List).map((json) {
+        final map = Map<String, dynamic>.from(json as Map);
+        return <String, dynamic>{
+          'acctID': map['AcctID'], 
+          'accountName': (map['AcctName'] ?? '').toString(),
+          'address': (map['Address'] ?? '').toString(),
+          'cityName': (map['CityID'] ?? '').toString(), 
+          'openingBalance': _toDouble(map['OBalance']),
+          'balance': _toDouble(map['Balance']),
+          'acctType': (map['AcctType'] ?? '').toString(),
+        };
+      }).toList();
 
-    if (!mounted) {
-      return;
+      if (!mounted) return;
+
+      setState(() {
+        _accounts = accounts;
+      });
+    } on ApiException catch (e) {
+      _showSnack('Failed to load accounts: ${e.message}');
     }
-
-    setState(() {
-      _accounts = fallbackAccounts;
-    });
   }
 
   Future<void> _loadVouchers() async {
-    final scopedKey = await _businessContextService.scopedKey(_voucherStorageKey);
-    final loadedVouchers = await _persistenceService.loadList<CashReceiptVoucher>(
-      scopedKey,
-      (json) => CashReceiptVoucher.fromJson(json),
-    );
-    final fallbackVouchers = loadedVouchers.isEmpty && scopedKey != _voucherStorageKey
-        ? await _persistenceService.loadList<CashReceiptVoucher>(
-            _voucherStorageKey,
-            (json) => CashReceiptVoucher.fromJson(json),
-          )
-        : loadedVouchers;
+    try {
+      // Fetch live data from your Node.js backend
+      final data = await _apiClient.get('/vouchers');
+      final List<dynamic> apiVouchers = data as List;
+      
+      final parsedVouchers = apiVouchers.map((json) {
+        final map = Map<String, dynamic>.from(json);
+        
+        // Your backend sends FromAcctName and ToAcctName
+        final isReceipt = map['RefType'] == 1;
+        final customerName = isReceipt 
+            ? (map['FromAcctName'] ?? 'Unknown') 
+            : (map['ToAcctName'] ?? 'Unknown');
+        
+        return CashReceiptVoucher(
+          id: map['DetailID'].toString(),
+          voucherNo: map['VouchNo'] ?? '',
+          date: DateTime.tryParse(map['Date'] ?? '') ?? DateTime.now(),
+          customerName: customerName,
+          address: '', // Not needed for the list
+          city: '',
+          openingBalance: 0,
+          description: map['Description'] ?? '',
+          amountReceived: _toDouble(map['amount']),
+          isPosted: map['IsPosted'] == 1,
+        );
+      }).toList();
 
-    if (!mounted) {
-      return;
+      if (!mounted) return;
+
+      setState(() {
+        _vouchers = parsedVouchers;
+      });
+      await _saveVouchers(); // Update local cache so it matches the server
+      
+    } catch (e) {
+      // If the API is unreachable, fallback to local storage
+      final scopedKey = await _businessContextService.scopedKey(_voucherStorageKey);
+      final loadedVouchers = await _persistenceService.loadList<CashReceiptVoucher>(
+        scopedKey,
+        (json) => CashReceiptVoucher.fromJson(json),
+      );
+      if (mounted) {
+        setState(() {
+          _vouchers = loadedVouchers;
+        });
+      }
     }
-
-    setState(() {
-      _vouchers = fallbackVouchers;
-    });
   }
+
 
   Future<void> _saveVouchers() async {
     final scopedKey = await _businessContextService.scopedKey(_voucherStorageKey);
@@ -227,11 +268,22 @@ class _VouchersPageState extends State<VouchersPage> {
     );
   }
 
-  List<String> get _customerNames {
+  // Get unique account types from loaded accounts
+  List<String> get _accountTypes {
     return _accounts
+        .map((a) => (a['acctType'] ?? '').toString())
+        .where((type) => type.isNotEmpty)
+        .toSet()
+        .toList();
+  }
+
+  // Get accounts filtered by a specific account type
+  List<String> _getAccountsForType(String? type) {
+    if (type == null) return [];
+    return _accounts
+        .where((a) => (a['acctType'] ?? '').toString() == type)
         .map((item) => (item['accountName'] as String?)?.trim() ?? '')
         .where((name) => name.isNotEmpty)
-        .toSet()
         .toList();
   }
 
@@ -243,6 +295,13 @@ class _VouchersPageState extends State<VouchersPage> {
       }
     }
     return null;
+  }
+
+  int? _findCustomerAcctID(String? name) {
+    if (name == null) return null;
+    final acct = _findCustomer(name);
+    final id = acct?['acctID'];
+    return id is int ? id : int.tryParse(id?.toString() ?? '');
   }
 
   double get _amountReceived {
@@ -261,59 +320,31 @@ class _VouchersPageState extends State<VouchersPage> {
     return value.isFinite ? value : 0;
   }
 
-  double get _journalDebitBalance =>
-      _journalDebitOpeningBalance - _journalDebitAmount;
-
-  double get _journalCreditBalance =>
-      _journalCreditOpeningBalance - _journalCreditAmount;
+  double get _journalDebitBalance => _journalDebitOpeningBalance - _journalDebitAmount;
+  double get _journalCreditBalance => _journalCreditOpeningBalance - _journalCreditAmount;
 
   VoucherSubmenu _submenuFromVoucherNo(String voucherNo) {
     final normalized = voucherNo.trim().toUpperCase();
-    if (normalized.startsWith('CP-')) {
-      return VoucherSubmenu.cashPaid;
-    }
-    if (normalized.startsWith('JV-')) {
-      return VoucherSubmenu.journalVoucher;
-    }
+    if (normalized.startsWith('CP-')) return VoucherSubmenu.cashPaid;
+    if (normalized.startsWith('JV-')) return VoucherSubmenu.journalVoucher;
     return VoucherSubmenu.cashReceipt;
   }
 
   String _voucherPrefix(VoucherSubmenu submenu) {
     switch (submenu) {
-      case VoucherSubmenu.cashReceipt:
-        return 'CR';
-      case VoucherSubmenu.cashPaid:
-        return 'CP';
-      case VoucherSubmenu.journalVoucher:
-        return 'JV';
-      case VoucherSubmenu.voucherList:
-        return 'CR';
+      case VoucherSubmenu.cashReceipt: return 'CR';
+      case VoucherSubmenu.cashPaid: return 'CP';
+      case VoucherSubmenu.journalVoucher: return 'JV';
+      case VoucherSubmenu.voucherList: return 'CR';
     }
   }
 
   String _voucherTitle(VoucherSubmenu submenu) {
     switch (submenu) {
-      case VoucherSubmenu.cashReceipt:
-        return 'Cash Receipt';
-      case VoucherSubmenu.cashPaid:
-        return 'Cash Paid';
-      case VoucherSubmenu.journalVoucher:
-        return 'Journal Voucher';
-      case VoucherSubmenu.voucherList:
-        return 'Voucher List';
-    }
-  }
-
-  String _amountLabel(VoucherSubmenu submenu) {
-    switch (submenu) {
-      case VoucherSubmenu.cashReceipt:
-        return 'Amount Received';
-      case VoucherSubmenu.cashPaid:
-        return 'Amount Paid';
-      case VoucherSubmenu.journalVoucher:
-        return 'Amount';
-      case VoucherSubmenu.voucherList:
-        return 'Amount';
+      case VoucherSubmenu.cashReceipt: return 'Cash Receipt';
+      case VoucherSubmenu.cashPaid: return 'Cash Paid';
+      case VoucherSubmenu.journalVoucher: return 'Journal Voucher';
+      case VoucherSubmenu.voucherList: return 'Voucher List';
     }
   }
 
@@ -324,27 +355,42 @@ class _VouchersPageState extends State<VouchersPage> {
   }
 
   void _rebuildUi() {
-    if (mounted) {
-      setState(() {});
-    }
+    if (mounted) setState(() {});
   }
 
   void _resetFormForNew() {
     _descriptionController.text = '';
     _amountReceivedController.text = '0';
     _voucherSearchController.clear();
-    final defaultCustomer = _customerNames.isNotEmpty ? _customerNames.first : null;
+    
+    final types = _accountTypes;
+    String defaultCustomerType = types.firstWhere((t) => t != 'Cash' && t != 'Bank', orElse: () => types.isNotEmpty ? types.first : '');
+    String defaultCashType = types.firstWhere((t) => t == 'Cash' || t == 'Bank', orElse: () => types.isNotEmpty ? types.first : '');
+
+    bool isReceipt = _selectedSubmenu == VoucherSubmenu.cashReceipt;
+
     setState(() {
       _selectedDate = DateTime.now();
       _voucherNo = _generateNextVoucherNo(_selectedSubmenu);
-      _selectedCustomer = defaultCustomer;
-      _address = '';
-      _city = '';
-      _openingBalance = 0;
+      
+      _fromAcctType = isReceipt ? defaultCustomerType : defaultCashType;
+      _toAcctType = isReceipt ? defaultCashType : defaultCustomerType;
+
+      final fromAccounts = _getAccountsForType(_fromAcctType);
+      final toAccounts = _getAccountsForType(_toAcctType);
+      
+      _fromAccount = fromAccounts.isNotEmpty ? fromAccounts.first : null;
+      _toAccount = toAccounts.isNotEmpty ? toAccounts.first : null;
+
+      if (isReceipt) {
+        _syncCustomerDetails(_fromAccount);
+      } else {
+        _syncCustomerDetails(_toAccount);
+      }
+
       _currentVoucherIndex = -1;
       _isEditing = false;
     });
-    _syncCustomerDetails(_selectedCustomer);
   }
 
   String _generateNextVoucherNo(VoucherSubmenu submenu) {
@@ -352,9 +398,7 @@ class _VouchersPageState extends State<VouchersPage> {
     var max = 0;
     for (final voucher in _vouchers) {
       final text = voucher.voucherNo.trim();
-      if (!text.startsWith('$prefix-')) {
-        continue;
-      }
+      if (!text.startsWith('$prefix-')) continue;
       final numberText = text.split('-').last;
       final number = int.tryParse(numberText);
       if (number != null && number > max) {
@@ -385,13 +429,6 @@ class _VouchersPageState extends State<VouchersPage> {
     _journalCreditOpeningBalance = _toDouble(selected?['openingBalance']);
   }
 
-  void _onCustomerChanged(String? customerName) {
-    setState(() {
-      _selectedCustomer = customerName;
-      _syncCustomerDetails(customerName);
-    });
-  }
-
   void _pickDate() async {
     final pickedDate = await showDatePicker(
       context: context,
@@ -399,9 +436,7 @@ class _VouchersPageState extends State<VouchersPage> {
       firstDate: DateTime(2000),
       lastDate: DateTime(2100),
     );
-    if (pickedDate == null || !mounted) {
-      return;
-    }
+    if (pickedDate == null || !mounted) return;
     setState(() {
       _selectedDate = pickedDate;
     });
@@ -415,9 +450,7 @@ class _VouchersPageState extends State<VouchersPage> {
       firstDate: DateTime(2000),
       lastDate: DateTime(2100),
     );
-    if (pickedDate == null || !mounted) {
-      return;
-    }
+    if (pickedDate == null || !mounted) return;
     setState(() {
       if (isDebit) {
         _journalDebitDate = pickedDate;
@@ -447,20 +480,20 @@ class _VouchersPageState extends State<VouchersPage> {
   }
 
   void _loadVoucherAt(int index) {
-    if (index < 0 || index >= _vouchers.length) {
-      return;
-    }
+    if (index < 0 || index >= _vouchers.length) return;
 
     final voucher = _vouchers[index];
     if (voucher.isPosted) {
       _showSnack('This voucher is posted and locked for editing.');
       return;
     }
+    
     _descriptionController.text = voucher.description;
     _amountReceivedController.text = voucher.amountReceived.toStringAsFixed(2);
     final voucherSubmenu = _submenuFromVoucherNo(voucher.voucherNo);
 
     if (voucherSubmenu == VoucherSubmenu.journalVoucher) {
+      // ... (Keep your existing Journal Voucher loading logic here) ...
       String? debitAccount;
       String? creditAccount;
       final parties = voucher.customerName.split('->');
@@ -496,12 +529,8 @@ class _VouchersPageState extends State<VouchersPage> {
         _selectedSubmenu = voucherSubmenu;
         _journalDebitDate = voucher.date;
         _journalCreditDate = voucher.date;
-        _journalDebitAccount = _customerNames.contains(debitAccount)
-            ? debitAccount
-            : null;
-        _journalCreditAccount = _customerNames.contains(creditAccount)
-            ? creditAccount
-            : null;
+        _journalDebitAccount = _getAccountsForType(null).contains(debitAccount) ? debitAccount : null;
+        _journalCreditAccount = _getAccountsForType(null).contains(creditAccount) ? creditAccount : null;
         _syncJournalDebitDetails(_journalDebitAccount);
         _syncJournalCreditDetails(_journalCreditAccount);
         _isEditing = true;
@@ -509,43 +538,53 @@ class _VouchersPageState extends State<VouchersPage> {
       return;
     }
 
+    // --- FIXED CASH RECEIPT / PAID LOGIC ---
     setState(() {
       _currentVoucherIndex = index;
       _selectedDate = voucher.date;
       _voucherNo = voucher.voucherNo;
       _selectedSubmenu = voucherSubmenu;
-      _selectedCustomer = _customerNames.contains(voucher.customerName)
-          ? voucher.customerName
-          : null;
-      _address = voucher.address;
-      _city = voucher.city;
-      _openingBalance = voucher.openingBalance;
+      
+      final customerType = _accountTypes.firstWhere((t) => t != 'Cash' && t != 'Bank', orElse: () => _accountTypes.isNotEmpty ? _accountTypes.first : '');
+      final cashType = _accountTypes.firstWhere((t) => t == 'Cash' || t == 'Bank', orElse: () => _accountTypes.isNotEmpty ? _accountTypes.first : '');
+
+      if (voucherSubmenu == VoucherSubmenu.cashReceipt) {
+        // Receipt: Customer (From) -> Cash (To)
+        _fromAcctType = customerType;
+        _toAcctType = cashType;
+        _fromAccount = voucher.customerName; 
+        // Try to find the specific cash account, fallback to first available
+        final cashAccounts = _getAccountsForType(_toAcctType);
+        _toAccount = cashAccounts.isNotEmpty ? cashAccounts.first : null; 
+      } else {
+        // Paid: Cash (From) -> Customer (To)
+        _fromAcctType = cashType;
+        _toAcctType = customerType;
+        final cashAccounts = _getAccountsForType(_fromAcctType);
+        _fromAccount = cashAccounts.isNotEmpty ? cashAccounts.first : null;
+        _toAccount = voucher.customerName;
+      }
+
+      _syncCustomerDetails(voucher.customerName);
       _isEditing = true;
     });
   }
 
+
   void _goFirst() {
-    if (_vouchers.isNotEmpty) {
-      _loadVoucherAt(0);
-    }
+    if (_vouchers.isNotEmpty) _loadVoucherAt(0);
   }
 
   void _goPrevious() {
-    if (_vouchers.isNotEmpty && _currentVoucherIndex > 0) {
-      _loadVoucherAt(_currentVoucherIndex - 1);
-    }
+    if (_vouchers.isNotEmpty && _currentVoucherIndex > 0) _loadVoucherAt(_currentVoucherIndex - 1);
   }
 
   void _goNext() {
-    if (_vouchers.isNotEmpty && _currentVoucherIndex < _vouchers.length - 1) {
-      _loadVoucherAt(_currentVoucherIndex + 1);
-    }
+    if (_vouchers.isNotEmpty && _currentVoucherIndex < _vouchers.length - 1) _loadVoucherAt(_currentVoucherIndex + 1);
   }
 
   void _goLast() {
-    if (_vouchers.isNotEmpty) {
-      _loadVoucherAt(_vouchers.length - 1);
-    }
+    if (_vouchers.isNotEmpty) _loadVoucherAt(_vouchers.length - 1);
   }
 
   Future<void> _saveCashReceipt() async {
@@ -561,13 +600,30 @@ class _VouchersPageState extends State<VouchersPage> {
       return;
     }
 
-    if (_selectedCustomer == null || _selectedCustomer!.trim().isEmpty) {
-      _showSnack('Please select customer');
+    final isReceipt = _selectedSubmenu == VoucherSubmenu.cashReceipt;
+    final customerName = isReceipt ? _fromAccount : _toAccount;
+    final cashName = isReceipt ? _toAccount : _fromAccount;
+
+    if (customerName == null || customerName.trim().isEmpty) {
+      _showSnack('Please select a customer account');
+      return;
+    }
+
+    if (cashName == null || cashName.trim().isEmpty) {
+      _showSnack('Please select a Cash or Bank account');
       return;
     }
 
     if (_amountReceived <= 0) {
-      _showSnack('Amount received must be greater than zero');
+      _showSnack('Amount must be greater than zero');
+      return;
+    }
+
+    final acctID = _findCustomerAcctID(customerName);
+    final cashID = _findCustomerAcctID(cashName);
+
+    if (acctID == null || cashID == null) {
+      _showSnack('Invalid Account IDs. Reload accounts.');
       return;
     }
 
@@ -577,13 +633,41 @@ class _VouchersPageState extends State<VouchersPage> {
           : DateTime.now().millisecondsSinceEpoch.toString(),
       voucherNo: _voucherNo,
       date: _selectedDate,
-      customerName: _selectedCustomer!,
+      customerName: customerName,
       address: _address,
       city: _city,
       openingBalance: _openingBalance,
       description: _descriptionController.text.trim(),
       amountReceived: _amountReceived,
     );
+
+    try {
+      if (isReceipt) {
+        await VoucherService().createCashReceipt(
+          date: voucher.date,
+          vouchNo: voucher.voucherNo,
+          amount: voucher.amountReceived,
+          description: voucher.description,
+          customerAcctID: acctID,
+          cashAcctID: cashID,
+        );
+      } else {
+        await VoucherService().createCashPaid(
+          date: voucher.date,
+          vouchNo: voucher.voucherNo,
+          amount: voucher.amountReceived,
+          description: voucher.description,
+          customerAcctID: acctID,
+          cashAcctID: cashID,
+        );
+      }
+    } on ApiException catch (e) {
+      _showSnack('Server error: ${e.message}');
+      return;
+    } catch (e) {
+      _showSnack('Failed to save: $e');
+      return;
+    }
 
     setState(() {
       if (_currentVoucherIndex >= 0 && _currentVoucherIndex < _vouchers.length) {
@@ -637,8 +721,7 @@ class _VouchersPageState extends State<VouchersPage> {
       address: _journalDebitAddress,
       city: _journalCreditCity,
       openingBalance: _journalDebitOpeningBalance,
-      description:
-          'DR:${_journalDebitDescriptionController.text.trim()} | CR:${_journalCreditDescriptionController.text.trim()}',
+      description: 'DR:${_journalDebitDescriptionController.text.trim()} | CR:${_journalCreditDescriptionController.text.trim()}',
       amountReceived: _journalDebitAmount,
     );
 
@@ -665,142 +748,117 @@ class _VouchersPageState extends State<VouchersPage> {
   }
 
   String _formatAmount(double value) {
-    if (!value.isFinite || value.isNaN) {
-      return '0.00';
-    }
+    if (!value.isFinite || value.isNaN) return '0.00';
     return value.toStringAsFixed(2);
   }
 
-  Future<void> _printVoucher() async {
+   Future<void> _printVoucher() async {
     CashReceiptVoucher? voucher;
     if (_currentVoucherIndex >= 0 && _currentVoucherIndex < _vouchers.length) {
       voucher = _vouchers[_currentVoucherIndex];
     }
-    if (voucher == null &&
-        (_voucherNo.trim().isEmpty || _selectedCustomer == null)) {
+    // Fixed: Check _fromAccount and _toAccount instead of _selectedCustomer
+    if (voucher == null && (_voucherNo.trim().isEmpty || (_fromAccount == null && _toAccount == null))) {
       _showSnack('Save the voucher before printing');
       return;
     }
 
+    Business? business;
     try {
-      final businesses = await _persistenceService.loadList<Business>(
-        BusinessContextService.businessesStorageKey,
-        (json) => Business.fromJson(json),
-      );
-      final business = businesses.isNotEmpty ? businesses.first : null;
+      final data = await _apiClient.get('/business');
+      final businesses = (data as List)
+          .map((json) => Business.fromApi(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      business = businesses.isNotEmpty ? businesses.first : null;
+    } on ApiException catch (_) {
+      business = null;
+    }
+
+    try {
       final voucherNo = voucher?.voucherNo ?? _voucherNo;
       final voucherDate = voucher?.date ?? _selectedDate;
-      final customerName = voucher?.customerName ?? _selectedCustomer ?? '';
+      // Fixed: Fallback to _fromAccount or _toAccount
+      final customerName = voucher?.customerName ?? _fromAccount ?? _toAccount ?? '';
       final address = voucher?.address ?? _address;
       final city = voucher?.city ?? _city;
       final openingBalance = voucher?.openingBalance ?? _openingBalance;
       final amountReceived = voucher?.amountReceived ?? _amountReceived;
-      final isCashPaid =
-          _submenuFromVoucherNo(voucherNo) == VoucherSubmenu.cashPaid;
+      final isCashPaid = _submenuFromVoucherNo(voucherNo) == VoucherSubmenu.cashPaid;
       final document = pw.Document();
       final title = isCashPaid ? 'CASH PAID' : 'CASH RECEIPT';
       final amountLabel = isCashPaid ? 'Cash paid' : 'Cash received';
-      final newBalance = isCashPaid
-          ? openingBalance + amountReceived
-          : openingBalance - amountReceived;
+      final newBalance = isCashPaid ? openingBalance + amountReceived : openingBalance - amountReceived;
 
       document.addPage(
-      pw.Page(
-        pageFormat: PdfPageFormat(
-          80 * PdfPageFormat.mm,
-          200 * PdfPageFormat.mm,
-          marginTop: 8 * PdfPageFormat.mm,
-          marginBottom: 8 * PdfPageFormat.mm,
-          marginLeft: 5 * PdfPageFormat.mm,
-          marginRight: 5 * PdfPageFormat.mm,
-        ),
-        build: (_) {
-          pw.Widget line() => pw.Divider(height: 10, thickness: 0.6);
-          pw.Widget labelValue(String label, String value,
-              {bool bold = false}) {
-            return pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              crossAxisAlignment: pw.CrossAxisAlignment.start,
-              children: [
-                pw.Expanded(
-                  child: pw.Text(label,
-                      style: pw.TextStyle(
-                          fontSize: 9,
-                          fontWeight:
-                              bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
-                ),
-                pw.SizedBox(width: 5),
-                pw.Expanded(
-                  child: pw.Text(value,
-                      textAlign: pw.TextAlign.right,
-                      style: pw.TextStyle(
-                          fontSize: 9,
-                          fontWeight:
-                              bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
-                ),
-              ],
-            );
-          }
+        pw.Page(
+          pageFormat: PdfPageFormat(
+            80 * PdfPageFormat.mm,
+            200 * PdfPageFormat.mm,
+            marginTop: 8 * PdfPageFormat.mm,
+            marginBottom: 8 * PdfPageFormat.mm,
+            marginLeft: 5 * PdfPageFormat.mm,
+            marginRight: 5 * PdfPageFormat.mm,
+          ),
+          build: (_) {
+            pw.Widget line() => pw.Divider(height: 10, thickness: 0.6);
+            pw.Widget labelValue(String label, String value, {bool bold = false}) {
+              return pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Expanded(
+                    child: pw.Text(label, style: pw.TextStyle(fontSize: 9, fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
+                  ),
+                  pw.SizedBox(width: 5),
+                  pw.Expanded(
+                    child: pw.Text(value, textAlign: pw.TextAlign.right, style: pw.TextStyle(fontSize: 9, fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
+                  ),
+                ],
+              );
+            }
 
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-            children: [
-              pw.Text(
-                business?.name.trim().isNotEmpty == true
-                    ? business!.name
-                    : 'SGR DELISH',
-                textAlign: pw.TextAlign.center,
-                style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
-              ),
-              pw.SizedBox(height: 4),
-              if (business?.address.trim().isNotEmpty == true)
-                pw.Text(business!.address,
-                    textAlign: pw.TextAlign.center,
-                    style: const pw.TextStyle(fontSize: 8)),
-              if (business?.phoneNo.trim().isNotEmpty == true)
-                pw.Text('Phone No: ${business!.phoneNo}',
-                    textAlign: pw.TextAlign.center,
-                    style: const pw.TextStyle(fontSize: 8)),
-              pw.SizedBox(height: 7),
-              pw.Text(title,
+            return pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+              children: [
+                pw.Text(
+                  business?.name.trim().isNotEmpty == true ? business!.name : 'SGR DELISH',
                   textAlign: pw.TextAlign.center,
-                  style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-              pw.SizedBox(height: 8),
+                  style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
+                ),
+                pw.SizedBox(height: 4),
+                if (business?.address.trim().isNotEmpty == true)
+                  pw.Text(business!.address, textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 8)),
+                if (business?.phoneNo.trim().isNotEmpty == true)
+                  pw.Text('Phone No: ${business!.phoneNo}', textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 8)),
+                pw.SizedBox(height: 7),
+                pw.Text(title, textAlign: pw.TextAlign.center, style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                pw.SizedBox(height: 8),
                 labelValue('Voucher No:', voucherNo, bold: true),
-              line(),
+                line(),
                 labelValue('Date:', _formatReceiptDate(voucherDate)),
                 labelValue('Customer Name:', customerName),
                 labelValue('Address:', address),
                 if (city.trim().isNotEmpty) labelValue('City:', city),
-              line(),
-              labelValue('Previous Balance',
-                  'Rs. ${_formatReceiptAmount(openingBalance)}',
-                  bold: true),
-              line(),
-              labelValue(amountLabel,
-                  'Rs. ${_formatReceiptAmount(amountReceived)}',
-                  bold: true),
-              labelValue('New Balance',
-                  'Rs. ${_formatReceiptAmount(newBalance)}',
-                  bold: true),
-              pw.SizedBox(height: 12),
-              line(),
-              pw.SizedBox(height: 26),
-              line(),
-              pw.Text('Received By:',
-                  style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
-            ],
-          );
-        },
-      ),
+                line(),
+                labelValue('Previous Balance', 'Rs. ${_formatReceiptAmount(openingBalance)}', bold: true),
+                line(),
+                labelValue(amountLabel, 'Rs. ${_formatReceiptAmount(amountReceived)}', bold: true),
+                labelValue('New Balance', 'Rs. ${_formatReceiptAmount(newBalance)}', bold: true),
+                pw.SizedBox(height: 12),
+                line(),
+                pw.SizedBox(height: 26),
+                line(),
+                pw.Text('Received By:', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+              ],
+            );
+          },
+        ),
       );
 
       final bytes = await document.save();
       await Printing.layoutPdf(onLayout: (_) async => bytes);
     } catch (error) {
-      if (mounted) {
-        _showSnack('Unable to open print preview: $error');
-      }
+      if (mounted) _showSnack('Unable to open print preview: $error');
     }
   }
 
@@ -813,10 +871,21 @@ class _VouchersPageState extends State<VouchersPage> {
   String _formatReceiptAmount(double amount) => amount.toStringAsFixed(2);
 
   Future<void> _deleteVoucher(CashReceiptVoucher voucher) async {
+    try {
+      final id = int.tryParse(voucher.id);
+      if (id != null) {
+        await VoucherService().deleteCashVoucher(id);
+      }
+    } catch (e) {
+      _showSnack('Failed to delete on server: $e');
+      return;
+    }
+
     setState(() {
       _vouchers.removeWhere((item) => item.id == voucher.id);
     });
     await _saveVouchers();
+
     if (_vouchers.isEmpty) {
       _resetFormForNew();
     } else {
@@ -825,20 +894,13 @@ class _VouchersPageState extends State<VouchersPage> {
     _showSnack('Voucher deleted successfully');
   }
 
-  Widget _buildFormField({
-    required String label,
-    required Widget child,
-  }) {
+  Widget _buildFormField({required String label, required Widget child}) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
           label.toUpperCase(),
-          style: const TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-            color: Color(0xff334155),
-          ),
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xff334155)),
         ),
         const SizedBox(height: 8),
         child,
@@ -846,34 +908,14 @@ class _VouchersPageState extends State<VouchersPage> {
     );
   }
 
-  Widget _buildExpandedFormField({
-    required String label,
-    required Widget child,
-    int flex = 1,
-  }) {
+  Widget _buildExpandedFormField({required String label, required Widget child, int flex = 1}) {
     return Expanded(
       flex: flex,
-      child: _buildFormField(
-        label: label,
-        child: child,
-      ),
+      child: _buildFormField(label: label, child: child),
     );
   }
 
-  String? get _selectedCustomerForDropdown {
-    final selected = _selectedCustomer;
-    if (selected == null) {
-      return null;
-    }
-    return _customerNames.contains(selected) ? selected : null;
-  }
-
-  Widget _buildActionButton({
-    required String label,
-    required IconData icon,
-    required Color color,
-    required VoidCallback onPressed,
-  }) {
+  Widget _buildActionButton({required String label, required IconData icon, required Color color, required VoidCallback onPressed}) {
     return SizedBox(
       height: 42,
       child: ElevatedButton.icon(
@@ -883,13 +925,311 @@ class _VouchersPageState extends State<VouchersPage> {
         style: ElevatedButton.styleFrom(
           backgroundColor: color,
           foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         ),
       ),
     );
   }
+
+  Widget _twoPanelLayout({required Widget left, required Widget right}) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 760) {
+          return SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [left, const SizedBox(height: 24), right],
+            ),
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: SingleChildScrollView(child: left)),
+            const SizedBox(width: 24),
+            Expanded(child: SingleChildScrollView(child: right)),
+          ],
+        );
+      },
+    );
+  }
+
+  // ==========================================
+  // CASH RECEIPT & CASH PAID UI
+  // ==========================================
+
+  Widget _buildCashReceiptForm() {
+    final isReceipt = _selectedSubmenu == VoucherSubmenu.cashReceipt;
+    final title = isReceipt ? 'Cash Receipt' : 'Cash Paid';
+    
+    final fromDetails = _findCustomer(_fromAccount ?? '');
+    final toDetails = _findCustomer(_toAccount ?? '');
+
+    final fromAddress = (fromDetails?['address'] ?? '').toString();
+    final fromCity = (fromDetails?['cityName'] ?? '').toString();
+    final fromBalance = _toDouble(fromDetails?['balance']);
+
+    final toAddress = (toDetails?['address'] ?? '').toString();
+    final toCity = (toDetails?['cityName'] ?? '').toString();
+    final toBalance = _toDouble(toDetails?['balance']);
+
+    final types = _accountTypes;
+
+    return Card(
+      child: Padding(
+        padding: EdgeInsets.all(Responsive.value(context, mobile: 12.0, desktop: 18.0)),
+        child: Column(
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                Text(
+                  title, 
+                  style: TextStyle(fontSize: Responsive.isMobile(context) ? 24 : 34, fontWeight: FontWeight.w700, color: const Color(0xff262643))
+                ),
+                Text(
+                  'Voucher No: $_voucherNo',
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            
+            Expanded(
+              child: _twoPanelLayout(
+                left: _buildCashSidePanel(
+                    title: isReceipt ? 'Received From' : 'Paid From',
+                    selectedAcctType: _fromAcctType,
+                    availableAcctTypes: types,
+                    onAcctTypeChanged: (val) {
+                      setState(() {
+                        _fromAcctType = val;
+                        final accs = _getAccountsForType(val);
+                        _fromAccount = accs.isNotEmpty ? accs.first : null;
+                        if (isReceipt) _syncCustomerDetails(_fromAccount);
+                      });
+                    },
+                    selectedAccount: _fromAccount,
+                    availableAccounts: _getAccountsForType(_fromAcctType),
+                    onAccountChanged: (val) {
+                      setState(() {
+                        _fromAccount = val;
+                        if (isReceipt) _syncCustomerDetails(val);
+                      });
+                    },
+                    address: fromAddress,
+                    city: fromCity,
+                    balanceText: _formatAmount(fromBalance),
+                  ),
+                right: _buildCashSidePanel(
+                    title: isReceipt ? 'Into Cash Account' : 'Paid To',
+                    selectedAcctType: _toAcctType,
+                    availableAcctTypes: types,
+                    onAcctTypeChanged: (val) {
+                      setState(() {
+                        _toAcctType = val;
+                        final accs = _getAccountsForType(val);
+                        _toAccount = accs.isNotEmpty ? accs.first : null;
+                        if (!isReceipt) _syncCustomerDetails(_toAccount);
+                      });
+                    },
+                    selectedAccount: _toAccount,
+                    availableAccounts: _getAccountsForType(_toAcctType),
+                    onAccountChanged: (val) {
+                      setState(() {
+                        _toAccount = val;
+                        if (!isReceipt) _syncCustomerDetails(val);
+                      });
+                    },
+                    address: toAddress,
+                    city: toCity,
+                    balanceText: _formatAmount(toBalance),
+                  ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            
+            SizedBox(
+              width: double.infinity,
+              height: 42,
+              child: ElevatedButton.icon(
+                onPressed: _saveCashReceipt,
+                icon: const Icon(Icons.save, size: 18),
+                label: Text('Save $title'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: isReceipt ? const Color(0xff22c55e) : const Color(0xffef4444),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCashSidePanel({
+    required String title,
+    required String? selectedAcctType,
+    required List<String> availableAcctTypes,
+    required ValueChanged<String?> onAcctTypeChanged,
+    required String? selectedAccount,
+    required List<String> availableAccounts,
+    required ValueChanged<String?> onAccountChanged,
+    required String address,
+    required String city,
+    required String balanceText,
+  }) {
+    final titleSize = Responsive.isMobile(context) ? 24.0 : 34.0;
+    return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: TextStyle(fontSize: titleSize, fontWeight: FontWeight.w700, color: const Color(0xff262643))),
+            const SizedBox(height: 14),
+            
+            // DATE
+            Row(
+              children: [
+                const SizedBox(
+                  width: 95,
+                  child: Text('DATE:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
+                ),
+                Expanded(
+                  child: Container(
+                    height: 38,
+                    alignment: Alignment.centerLeft,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(borderRadius: BorderRadius.circular(4), border: Border.all(color: const Color(0xffd6d7e1))),
+                    child: Text(_selectedDate.toIso8601String().split('T').first, style: const TextStyle(fontSize: 14)),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                SizedBox(
+                  height: 34,
+                  width: 34,
+                  child: ElevatedButton(
+                    onPressed: _pickDate,
+                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xfff59e0b), padding: EdgeInsets.zero, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4))),
+                    child: const Icon(Icons.calendar_today, color: Colors.white, size: 16),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            
+            // ACCT TYPE
+            Row(
+              children: [
+                const SizedBox(
+                  width: 95,
+                  child: Text('ACCT TYPE:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
+                ),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    isExpanded: true,
+                    initialValue: availableAcctTypes.contains(selectedAcctType) ? selectedAcctType : null,
+                    items: availableAcctTypes.map((type) => DropdownMenuItem<String>(value: type, child: Text(type))).toList(),
+                    onChanged: onAcctTypeChanged,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+
+            // ACCOUNT
+            Row(
+              children: [
+                const SizedBox(
+                  width: 95,
+                  child: Text('ACCOUNT:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
+                ),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    isExpanded: true,
+                    initialValue: availableAccounts.contains(selectedAccount) ? selectedAccount : null,
+                    items: availableAccounts.map((name) => DropdownMenuItem<String>(value: name, child: Text(name))).toList(),
+                    onChanged: onAccountChanged,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            
+            // DESCRIPTION
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(
+                  width: 95,
+                  child: Text('DESCRIPTION', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _descriptionController,
+                    maxLines: 1,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            
+            // ACCOUNT DETAILS
+            const Text('ACCOUNT DETAILS', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w500, color: Color(0xff4b4a65))),
+            const SizedBox(height: 10),
+            Text('ADDRESS: $address', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: Color(0xff3f3f5a))),
+            const SizedBox(height: 8),
+            Text('CITY: $city', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: Color(0xff3f3f5a))),
+            const SizedBox(height: 8),
+            Text('BALANCE: $balanceText', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Color(0xff3f3f5a))),
+            const SizedBox(height: 20),
+            
+            // AMOUNT
+            Row(
+              children: [
+                const SizedBox(
+                  width: 95,
+                  child: Text('AMOUNT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _amountReceivedController,
+                    keyboardType: TextInputType.number,
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+  }
+
+  // ==========================================
+  // JOURNAL VOUCHER UI
+  // ==========================================
 
   Widget _buildJournalSidePanel({
     required String title,
@@ -904,50 +1244,28 @@ class _VouchersPageState extends State<VouchersPage> {
     required String balanceText,
     required TextEditingController amountController,
   }) {
-    final validSelectedAccount =
-        selectedAccount != null && _customerNames.contains(selectedAccount)
-            ? selectedAccount
-            : null;
+    final validSelectedAccount = selectedAccount != null && _getAccountsForType(null).contains(selectedAccount) ? selectedAccount : null;
 
-    return Expanded(
-      child: Column(
+    final titleSize = Responsive.isMobile(context) ? 24.0 : 34.0;
+
+    return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 34,
-              fontWeight: FontWeight.w700,
-              color: Color(0xff262643),
-            ),
-          ),
+          Text(title, style: TextStyle(fontSize: titleSize, fontWeight: FontWeight.w700, color: const Color(0xff262643))),
           const SizedBox(height: 14),
           Row(
             children: [
               const SizedBox(
                 width: 95,
-                child: Text(
-                  'DATE:',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xff3f3f5a),
-                  ),
-                ),
+                child: Text('DATE:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
               ),
               Expanded(
                 child: Container(
                   height: 38,
                   alignment: Alignment.centerLeft,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: const Color(0xffd6d7e1)),
-                  ),
-                  child: Text(
-                    selectedDate.toIso8601String().split('T').first,
-                    style: const TextStyle(fontSize: 14),
-                  ),
+                  decoration: BoxDecoration(borderRadius: BorderRadius.circular(4), border: Border.all(color: const Color(0xffd6d7e1))),
+                  child: Text(selectedDate.toIso8601String().split('T').first, style: const TextStyle(fontSize: 14)),
                 ),
               ),
               const SizedBox(width: 4),
@@ -956,13 +1274,7 @@ class _VouchersPageState extends State<VouchersPage> {
                 width: 34,
                 child: ElevatedButton(
                   onPressed: onPickDate,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xfff59e0b),
-                    padding: EdgeInsets.zero,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ),
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xfff59e0b), padding: EdgeInsets.zero, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4))),
                   child: const Icon(Icons.calendar_today, color: Colors.white, size: 16),
                 ),
               ),
@@ -973,36 +1285,18 @@ class _VouchersPageState extends State<VouchersPage> {
             children: [
               SizedBox(
                 width: 95,
-                child: Text(
-                  '$accountLabel:',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xff3f3f5a),
-                  ),
-                ),
+                child: Text('$accountLabel:', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
               ),
               Expanded(
                 child: DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: validSelectedAccount,
-                  items: _customerNames
-                      .map(
-                        (name) => DropdownMenuItem<String>(
-                          value: name,
-                          child: Text(name),
-                        ),
-                      )
-                      .toList(),
+                  items: _getAccountsForType(null).map((name) => DropdownMenuItem<String>(value: name, child: Text(name))).toList(),
                   onChanged: onAccountChanged,
                   decoration: InputDecoration(
                     isDense: true,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 10,
-                    ),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                   ),
                 ),
               ),
@@ -1014,14 +1308,7 @@ class _VouchersPageState extends State<VouchersPage> {
             children: [
               const SizedBox(
                 width: 95,
-                child: Text(
-                  'DESCRIPTION',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xff3f3f5a),
-                  ),
-                ),
+                child: Text('DESCRIPTION', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
               ),
               Expanded(
                 child: TextField(
@@ -1029,67 +1316,27 @@ class _VouchersPageState extends State<VouchersPage> {
                   maxLines: 1,
                   decoration: InputDecoration(
                     isDense: true,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 10,
-                    ),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                   ),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 14),
-          const Text(
-            'ACCOUNT DETAILS',
-            style: TextStyle(
-              fontSize: 30,
-              fontWeight: FontWeight.w500,
-              color: Color(0xff4b4a65),
-            ),
-          ),
+          const Text('ACCOUNT DETAILS', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w500, color: Color(0xff4b4a65))),
           const SizedBox(height: 10),
-          Text(
-            'ADDRESS: $address',
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: Color(0xff3f3f5a),
-            ),
-          ),
+          Text('ADDRESS: $address', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: Color(0xff3f3f5a))),
           const SizedBox(height: 8),
-          Text(
-            'CITY: $city',
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: Color(0xff3f3f5a),
-            ),
-          ),
+          Text('CITY: $city', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: Color(0xff3f3f5a))),
           const SizedBox(height: 8),
-          Text(
-            'BALANCE: $balanceText',
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: Color(0xff3f3f5a),
-            ),
-          ),
+          Text('BALANCE: $balanceText', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Color(0xff3f3f5a))),
           const SizedBox(height: 20),
           Row(
             children: [
               const SizedBox(
                 width: 95,
-                child: Text(
-                  'AMOUNT',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xff3f3f5a),
-                  ),
-                ),
+                child: Text('AMOUNT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xff3f3f5a))),
               ),
               Expanded(
                 child: TextField(
@@ -1097,34 +1344,26 @@ class _VouchersPageState extends State<VouchersPage> {
                   keyboardType: TextInputType.number,
                   decoration: InputDecoration(
                     isDense: true,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 10,
-                    ),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(4)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                   ),
                 ),
               ),
             ],
           ),
         ],
-      ),
-    );
+      );
   }
 
   Widget _buildJournalVoucherForm() {
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: EdgeInsets.all(Responsive.value(context, mobile: 12.0, desktop: 18.0)),
         child: Column(
           children: [
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildJournalSidePanel(
+              child: _twoPanelLayout(
+                left: _buildJournalSidePanel(
                     title: 'Amount Received From',
                     accountLabel: 'ACCOUNT',
                     selectedDate: _journalDebitDate,
@@ -1142,8 +1381,7 @@ class _VouchersPageState extends State<VouchersPage> {
                     balanceText: _formatAmount(_journalDebitBalance),
                     amountController: _journalDebitAmountController,
                   ),
-                  const SizedBox(width: 24),
-                  _buildJournalSidePanel(
+                right: _buildJournalSidePanel(
                     title: 'Amount Paid/Deposited',
                     accountLabel: 'CUSTOMERS',
                     selectedDate: _journalCreditDate,
@@ -1161,7 +1399,6 @@ class _VouchersPageState extends State<VouchersPage> {
                     balanceText: _formatAmount(_journalCreditBalance),
                     amountController: _journalCreditAmountController,
                   ),
-                ],
               ),
             ),
             const SizedBox(height: 12),
@@ -1171,7 +1408,7 @@ class _VouchersPageState extends State<VouchersPage> {
               child: ElevatedButton.icon(
                 onPressed: _saveCashReceipt,
                 icon: const Icon(Icons.save, size: 16),
-                label: const Text(''),
+                label: const Text('Save Journal Voucher'),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xff9f7aea),
                   foregroundColor: Colors.white,
@@ -1184,411 +1421,9 @@ class _VouchersPageState extends State<VouchersPage> {
     );
   }
 
-  Widget _buildCashReceiptForm() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 900;
-        final title = _voucherTitle(_selectedSubmenu);
-        final amountLabel = _amountLabel(_selectedSubmenu);
-        final form = Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      title,
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xff1e293b),
-                      ),
-                    ),
-                    Chip(
-                      label: Text(_isEditing ? 'Editing' : 'New'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _voucherSearchController,
-                        decoration: InputDecoration(
-                          hintText: 'Voucher No',
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 12,
-                          ),
-                        ),
-                        onSubmitted: (_) => _findVoucher(),
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    SizedBox(
-                      width: 170,
-                      child: ElevatedButton.icon(
-                        onPressed: _findVoucher,
-                        icon: const Icon(Icons.search),
-                        label: const Text('Find'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xff8b5cf6),
-                          foregroundColor: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                if (isWide)
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: Column(
-                          children: [
-                            Row(
-                              children: [
-                                _buildExpandedFormField(
-                                  label: 'Date',
-                                  flex: 2,
-                                  child: InkWell(
-                                    onTap: _pickDate,
-                                    child: InputDecorator(
-                                      decoration: InputDecoration(
-                                        border: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(8),
-                                        ),
-                                        contentPadding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 14,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        _selectedDate.toIso8601String().split('T').first,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 16),
-                                _buildExpandedFormField(
-                                  label: 'Customer',
-                                  flex: 3,
-                                  child: DropdownButtonFormField<String>(
-                                    initialValue: _selectedCustomerForDropdown,
-                                    items: _customerNames
-                                        .map(
-                                          (name) => DropdownMenuItem<String>(
-                                            value: name,
-                                            child: Text(name),
-                                          ),
-                                        )
-                                        .toList(),
-                                    onChanged: _onCustomerChanged,
-                                    decoration: InputDecoration(
-                                      border: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(8),
-                                      ),
-                                      contentPadding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 12,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-                            _buildFormField(
-                              label: 'Description',
-                              child: TextField(
-                                controller: _descriptionController,
-                                maxLines: 4,
-                                decoration: InputDecoration(
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            _buildFormField(
-                              label: amountLabel,
-                              child: TextField(
-                                controller: _amountReceivedController,
-                                keyboardType: TextInputType.number,
-                                decoration: InputDecoration(
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        child: Column(
-                          children: [
-                            Row(
-                              children: [
-                                _buildExpandedFormField(
-                                  label: 'Address',
-                                  child: Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      border: Border.all(color: const Color(0xffcbd5e1)),
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(_address.isEmpty ? '-' : _address),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-                            Row(
-                              children: [
-                                _buildExpandedFormField(
-                                  label: 'City',
-                                  child: Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      border: Border.all(color: const Color(0xffcbd5e1)),
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(_city.isEmpty ? '-' : _city),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-                            Row(
-                              children: [
-                                _buildExpandedFormField(
-                                  label: 'Balance',
-                                  child: Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      border: Border.all(color: const Color(0xffcbd5e1)),
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(
-                                      _balance.toStringAsFixed(2),
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  )
-                else ...[
-                  _buildFormField(
-                    label: 'Date',
-                    child: InkWell(
-                      onTap: _pickDate,
-                      child: InputDecorator(
-                        decoration: InputDecoration(
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 14,
-                          ),
-                        ),
-                        child: Text(_selectedDate.toIso8601String().split('T').first),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: 'Customer',
-                    child: DropdownButtonFormField<String>(
-                      initialValue: _selectedCustomerForDropdown,
-                      items: _customerNames
-                          .map(
-                            (name) => DropdownMenuItem<String>(
-                              value: name,
-                              child: Text(name),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: _onCustomerChanged,
-                      decoration: InputDecoration(
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 12,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: 'Address',
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: const Color(0xffcbd5e1)),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(_address.isEmpty ? '-' : _address),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: 'City',
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: const Color(0xffcbd5e1)),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(_city.isEmpty ? '-' : _city),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: 'Balance',
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: const Color(0xffcbd5e1)),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        _balance.toStringAsFixed(2),
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: 'Description',
-                    child: TextField(
-                      controller: _descriptionController,
-                      maxLines: 3,
-                      decoration: InputDecoration(
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildFormField(
-                    label: amountLabel,
-                    child: TextField(
-                      controller: _amountReceivedController,
-                      keyboardType: TextInputType.number,
-                      decoration: InputDecoration(
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 20),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  alignment: WrapAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildActionButton(
-                          label: 'First',
-                          icon: Icons.first_page,
-                          color: const Color(0xff64748b),
-                          onPressed: _goFirst,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Prev',
-                          icon: Icons.navigate_before,
-                          color: const Color(0xff64748b),
-                          onPressed: _goPrevious,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Next',
-                          icon: Icons.navigate_next,
-                          color: const Color(0xff64748b),
-                          onPressed: _goNext,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Last',
-                          icon: Icons.last_page,
-                          color: const Color(0xff64748b),
-                          onPressed: _goLast,
-                        ),
-                      ],
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildActionButton(
-                          label: 'New',
-                          icon: Icons.add,
-                          color: const Color(0xff8b5cf6),
-                          onPressed: _resetFormForNew,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Save',
-                          icon: Icons.save,
-                          color: const Color(0xff22c55e),
-                          onPressed: _saveCashReceipt,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Cancel',
-                          icon: Icons.cancel,
-                          color: const Color(0xffef4444),
-                          onPressed: _cancelChanges,
-                        ),
-                        const SizedBox(width: 8),
-                        _buildActionButton(
-                          label: 'Print',
-                          icon: Icons.print,
-                          color: const Color(0xff8b5cf6),
-                          onPressed: _printVoucher,
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
-
-        return form;
-      },
-    );
-  }
+  // ==========================================
+  // VOUCHER LIST UI
+  // ==========================================
 
   Widget _buildVoucherList() {
     final listVouchers = _filteredVouchersForList();
@@ -1598,14 +1433,7 @@ class _VouchersPageState extends State<VouchersPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Voucher List',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w800,
-                color: Color(0xff1e293b),
-              ),
-            ),
+            const Text('Voucher List', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: Color(0xff1e293b))),
             const SizedBox(height: 12),
             Wrap(
               spacing: 12,
@@ -1614,34 +1442,24 @@ class _VouchersPageState extends State<VouchersPage> {
                 ChoiceChip(
                   label: const Text('Cash Receipt'),
                   selected: _historyFilter == VoucherSubmenu.cashReceipt,
-                  onSelected: (_) => setState(() {
-                    _historyFilter = VoucherSubmenu.cashReceipt;
-                  }),
+                  onSelected: (_) => setState(() => _historyFilter = VoucherSubmenu.cashReceipt),
                 ),
                 ChoiceChip(
                   label: const Text('Cash Paid'),
                   selected: _historyFilter == VoucherSubmenu.cashPaid,
-                  onSelected: (_) => setState(() {
-                    _historyFilter = VoucherSubmenu.cashPaid;
-                  }),
+                  onSelected: (_) => setState(() => _historyFilter = VoucherSubmenu.cashPaid),
                 ),
                 ChoiceChip(
                   label: const Text('Journal Voucher'),
                   selected: _historyFilter == VoucherSubmenu.journalVoucher,
-                  onSelected: (_) => setState(() {
-                    _historyFilter = VoucherSubmenu.journalVoucher;
-                  }),
+                  onSelected: (_) => setState(() => _historyFilter = VoucherSubmenu.journalVoucher),
                 ),
               ],
             ),
             const SizedBox(height: 12),
             if (listVouchers.isEmpty)
               Expanded(
-                child: Center(
-                  child: Text(
-                    'No ${_voucherTitle(_historyFilter).toLowerCase()} saved yet',
-                  ),
-                ),
+                child: Center(child: Text('No ${_voucherTitle(_historyFilter).toLowerCase()} saved yet')),
               )
             else
               Expanded(
@@ -1651,109 +1469,90 @@ class _VouchersPageState extends State<VouchersPage> {
                   itemBuilder: (context, index) {
                     final voucher = listVouchers[index];
                     final dateStr = voucher.date.toIso8601String().split('T').first;
+                    final isNarrowRow = Responsive.isMobile(context);
+                    final idCol = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Voucher: ${voucher.voucherNo}', overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+                        Text(dateStr, style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+                      ],
+                    );
+                    final customerCol = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(voucher.customerName, style: const TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis),
+                        Text(_voucherTitle(_submenuFromVoucherNo(voucher.voucherNo)), style: TextStyle(fontSize: 11, color: Colors.blue[600])),
+                      ],
+                    );
+                    final amountCol = Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(voucher.amountReceived.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.w700)),
+                        Text('Bal: ${voucher.balance.toStringAsFixed(2)}', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                      ],
+                    );
+                    final actionsRow = Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.edit, size: 18),
+                          onPressed: () {
+                            final originalIndex = _vouchers.indexWhere((item) => item.id == voucher.id);
+                            if (originalIndex != -1) _loadVoucherAt(originalIndex);
+                          },
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.print, size: 18),
+                          tooltip: 'Print receipt',
+                          onPressed: () async {
+                            final originalIndex = _vouchers.indexWhere((item) => item.id == voucher.id);
+                            if (originalIndex == -1) return;
+                            setState(() {
+                              _currentVoucherIndex = originalIndex;
+                            });
+                            await _printVoucher();
+                          },
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.delete, size: 18),
+                          onPressed: () => _deleteVoucher(voucher),
+                        ),
+                      ],
+                    );
                     return Container(
                       padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            flex: 2,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                      child: isNarrowRow
+                          ? Column(
                               children: [
-                                Text(
-                                  'Voucher: ${voucher.voucherNo}',
-                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(child: idCol),
+                                    const SizedBox(width: 8),
+                                    amountCol,
+                                  ],
                                 ),
-                                Text(
-                                  dateStr,
-                                  style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                                const SizedBox(height: 4),
+                                Row(
+                                  children: [
+                                    Expanded(child: customerCol),
+                                    actionsRow,
+                                  ],
                                 ),
                               ],
-                            ),
-                          ),
-                          Expanded(
-                            flex: 2,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                            )
+                          : Row(
                               children: [
-                                Text(
-                                  voucher.customerName,
-                                  style: const TextStyle(fontSize: 12),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                Text(
-                                  _voucherTitle(_submenuFromVoucherNo(voucher.voucherNo)),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: Colors.blue[600],
-                                  ),
-                                ),
+                                Expanded(flex: 2, child: idCol),
+                                Expanded(flex: 2, child: customerCol),
+                                Expanded(child: amountCol),
+                                SizedBox(width: 120, child: actionsRow),
                               ],
                             ),
-                          ),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text(
-                                  voucher.amountReceived.toStringAsFixed(2),
-                                  style: const TextStyle(fontWeight: FontWeight.w700),
-                                ),
-                                Text(
-                                  'Bal: ${voucher.balance.toStringAsFixed(2)}',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: Colors.grey[600],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          SizedBox(
-                            width: 90,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.edit, size: 18),
-                                  onPressed: () {
-                                    final originalIndex = _vouchers.indexWhere((item) => item.id == voucher.id);
-                                    if (originalIndex != -1) {
-                                      _loadVoucherAt(originalIndex);
-                                    }
-                                  },
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.print, size: 18),
-                                  tooltip: 'Print receipt',
-                                  onPressed: () async {
-                                    final originalIndex = _vouchers.indexWhere(
-                                      (item) => item.id == voucher.id,
-                                    );
-                                    if (originalIndex == -1) {
-                                      return;
-                                    }
-                                    setState(() {
-                                      _currentVoucherIndex = originalIndex;
-                                      _voucherNo = voucher.voucherNo;
-                                      _selectedDate = voucher.date;
-                                      _selectedCustomer = voucher.customerName;
-                                      _address = voucher.address;
-                                      _city = voucher.city;
-                                      _openingBalance = voucher.openingBalance;
-                                    });
-                                    await _printVoucher();
-                                  },
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.delete, size: 18),
-                                  onPressed: () => _deleteVoucher(voucher),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
                     );
                   },
                 ),
@@ -1771,7 +1570,7 @@ class _VouchersPageState extends State<VouchersPage> {
         MenuHeader(section: MenuSection.vouchers),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.all(16),
+            padding: EdgeInsets.all(Responsive.value(context, mobile: 12.0, desktop: 16.0)),
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 180),
               child: _selectedSubmenu == VoucherSubmenu.voucherList
@@ -1787,9 +1586,7 @@ class _VouchersPageState extends State<VouchersPage> {
   }
 
   void _showSnack(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 }
 

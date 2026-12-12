@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:pos_flutter_app/services/business_context_service.dart';
-import 'package:pos_flutter_app/services/data_persistence_service.dart';
+import 'package:pos_flutter_app/services/api_client.dart';
+import 'package:pos_flutter_app/utils/responsive.dart';
+import 'package:pos_flutter_app/pages/account_management_page.dart' show Account;
+import 'package:pos_flutter_app/pages/product_catalog_page.dart' show Product;
 
 enum PurchaseFormMode {
   newPurchase,
@@ -8,10 +10,13 @@ enum PurchaseFormMode {
   history,
   invoices,
   order,
+  edit,
 }
 
 class PurchaseLineItem {
   final String id;
+  final String productId;   // ✅ UUID, captured at add time
+  final String storeId;     // ✅ UUID
   final String storeName;
   final String productName;
   final int qtyPacks;
@@ -22,6 +27,8 @@ class PurchaseLineItem {
 
   PurchaseLineItem({
     required this.id,
+    this.productId = '',
+    this.storeId = '',
     required this.storeName,
     required this.productName,
     required this.qtyPacks,
@@ -33,6 +40,8 @@ class PurchaseLineItem {
 
   PurchaseLineItem copyWith({
     String? id,
+    String? productId,
+    String? storeId,
     String? storeName,
     String? productName,
     int? qtyPacks,
@@ -43,6 +52,8 @@ class PurchaseLineItem {
   }) {
     return PurchaseLineItem(
       id: id ?? this.id,
+      productId: productId ?? this.productId,
+      storeId: storeId ?? this.storeId,
       storeName: storeName ?? this.storeName,
       productName: productName ?? this.productName,
       qtyPacks: qtyPacks ?? this.qtyPacks,
@@ -55,6 +66,8 @@ class PurchaseLineItem {
 
   Map<String, dynamic> toJson() => {
         'id': id,
+        'productId': productId,
+        'storeId': storeId,
         'storeName': storeName,
         'productName': productName,
         'qtyPacks': qtyPacks,
@@ -64,16 +77,28 @@ class PurchaseLineItem {
         'amount': amount,
       };
 
+  // Accept both camelCase and PascalCase keys from the API.
   factory PurchaseLineItem.fromJson(Map<String, dynamic> json) {
     return PurchaseLineItem(
-      id: (json['id'] ?? '').toString(),
-      storeName: (json['storeName'] ?? '').toString(),
-      productName: (json['productName'] ?? '').toString(),
-      qtyPacks: _toInt(json['qtyPacks']),
-      packing: (json['packing'] ?? '').toString(),
-      pieces: _toInt(json['pieces']),
-      rate: _toDouble(json['rate']),
-      amount: _toDouble(json['amount']),
+      id: (json['id'] ?? json['ID'] ?? json['ItemID'] ?? '').toString(),
+      productId:
+          (json['productId'] ?? json['ProductID'] ?? json['ProductId'] ?? '')
+              .toString(),
+      storeId: (json['storeId'] ?? json['StoreID'] ?? json['StoreId'] ?? '')
+          .toString(),
+      storeName: (json['storeName'] ?? json['StoreName'] ?? '').toString(),
+      productName:
+          (json['productName'] ?? json['ProductName'] ?? '').toString(),
+      qtyPacks: _toInt(
+        json['qtyPacks'] ??
+            json['Qty'] ??
+            json['QtyPacks'] ??
+            json['QtyPack'],
+      ),
+      packing: (json['packing'] ?? json['Packing'] ?? '').toString(),
+      pieces: _toInt(json['pieces'] ?? json['Pieces'] ?? json['Pcs']),
+      rate: _toDouble(json['rate'] ?? json['PPrice'] ?? json['Rate']),
+      amount: _toDouble(json['amount'] ?? json['Amount']),
     );
   }
 }
@@ -90,6 +115,11 @@ class PurchaseVoucher {
   final String notes;
   final double discount;
   final double cashPaid;
+  final bool isPosted;
+  final bool isReturn;
+
+  final double apiTotalAmount;
+  final double apiNetAmount;
 
   PurchaseVoucher({
     required this.id,
@@ -105,15 +135,17 @@ class PurchaseVoucher {
     required this.cashPaid,
     this.isPosted = false,
     this.isReturn = false,
+    this.apiTotalAmount = 0.0,
+    this.apiNetAmount = 0.0,
   });
 
-  final bool isPosted;
-  final bool isReturn;
+  double get totalAmount => items.isNotEmpty
+      ? items.fold<double>(0, (sum, item) => sum + item.amount)
+      : apiTotalAmount;
 
-  double get totalAmount =>
-      items.fold<double>(0, (sum, item) => sum + item.amount);
-
-  double get netAmount => (totalAmount - discount).clamp(0, double.infinity);
+  double get netAmount => items.isNotEmpty
+      ? (totalAmount - discount).clamp(0, double.infinity)
+      : apiNetAmount;
 
   double get balance => netAmount - cashPaid;
 
@@ -131,6 +163,8 @@ class PurchaseVoucher {
     double? cashPaid,
     bool? isPosted,
     bool? isReturn,
+    double? apiTotalAmount,
+    double? apiNetAmount,
   }) {
     return PurchaseVoucher(
       id: id ?? this.id,
@@ -146,6 +180,8 @@ class PurchaseVoucher {
       cashPaid: cashPaid ?? this.cashPaid,
       isPosted: isPosted ?? this.isPosted,
       isReturn: isReturn ?? this.isReturn,
+      apiTotalAmount: apiTotalAmount ?? this.apiTotalAmount,
+      apiNetAmount: apiNetAmount ?? this.apiNetAmount,
     );
   }
 
@@ -165,8 +201,9 @@ class PurchaseVoucher {
         'isReturn': isReturn,
       };
 
+  // Accept both 'items' and 'Items' from the API.
   factory PurchaseVoucher.fromJson(Map<String, dynamic> json) {
-    final rawItems = json['items'];
+    final rawItems = json['items'] ?? json['Items'];
     final items = <PurchaseLineItem>[];
     if (rawItems is List) {
       for (final item in rawItems) {
@@ -178,22 +215,35 @@ class PurchaseVoucher {
       }
     }
 
+    DateTime parsedDate = DateTime.now();
+    final dateStr = json['InvoiceDate'] ?? json['date'];
+    if (dateStr != null) {
+      parsedDate =
+          DateTime.tryParse(dateStr.toString().replaceAll(' ', 'T')) ??
+              DateTime.now();
+    }
+
     return PurchaseVoucher(
-      id: (json['id'] ?? '').toString(),
-      invoiceNo: (json['invoiceNo'] ?? '').toString(),
-      date:
-          DateTime.tryParse((json['date'] ?? '').toString()) ?? DateTime.now(),
-      accountName: (json['accountName'] ?? '').toString(),
+      id: (json['InvoiceID'] ?? json['id'] ?? '').toString(),
+      invoiceNo: (json['InvoiceNo'] ?? json['invoiceNo'] ?? '').toString(),
+      date: parsedDate,
+      accountName:
+          (json['AcctName'] ?? json['accountName'] ?? '').toString(),
       address: (json['address'] ?? '').toString(),
-      previousBalance: _toDouble(json['previousBalance']),
-      storeName: (json['storeName'] ?? '').toString(),
+      previousBalance:
+          _toDouble(json['PrevBalance'] ?? json['previousBalance']),
+      storeName:
+          (json['StoreName'] ?? json['storeName'] ?? '').toString(),
       items: items,
-      notes: (json['notes'] ?? '').toString(),
-      discount: _toDouble(json['discount']),
-      cashPaid: _toDouble(json['cashPaid']),
-      isPosted: json['isPosted'] == true,
-        isReturn: json['isReturn'] == true ||
-          (json['invoiceNo'] ?? '').toString().startsWith('PR-'),
+      notes: (json['Remarks'] ?? json['notes'] ?? '').toString(),
+      discount: _toDouble(json['Discount'] ?? json['discount']),
+      cashPaid: _toDouble(json['Paid'] ?? json['cashPaid']),
+      isPosted: json['IsPosted'] == 1 || json['isPosted'] == true,
+      isReturn: (json['InvoiceNo'] ?? json['invoiceNo'] ?? '')
+          .toString()
+          .startsWith('PR-'),
+      apiTotalAmount: _toDouble(json['Amount']),
+      apiNetAmount: _toDouble(json['NetAmount']),
     );
   }
 }
@@ -202,9 +252,9 @@ class PurchaseInvoiceDetailsPage extends StatelessWidget {
   final PurchaseVoucher voucher;
 
   const PurchaseInvoiceDetailsPage({
-    Key? key,
+    super.key,
     required this.voucher,
-  }) : super(key: key);
+  });
 
   Widget _summaryTile({required String label, required String value}) {
     return Container(
@@ -267,16 +317,19 @@ class PurchaseInvoiceDetailsPage extends StatelessWidget {
                       children: [
                         Text(
                           'Date: $dateStr',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600),
                         ),
                         Text(
                           'Account: ${voucher.accountName}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600),
                         ),
                         if (voucher.address.trim().isNotEmpty)
                           Text(
                             'Address: ${voucher.address.trim()}',
-                            style: const TextStyle(fontWeight: FontWeight.w500),
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w500),
                           ),
                       ],
                     ),
@@ -298,32 +351,32 @@ class PurchaseInvoiceDetailsPage extends StatelessWidget {
                                   flex: 4,
                                   child: Text(
                                     'Product',
-                                    style:
-                                        TextStyle(fontWeight: FontWeight.w700),
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.w700),
                                   ),
                                 ),
                                 Expanded(
                                   child: Text(
                                     'Qty',
                                     textAlign: TextAlign.right,
-                                    style:
-                                        TextStyle(fontWeight: FontWeight.w700),
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.w700),
                                   ),
                                 ),
                                 Expanded(
                                   child: Text(
                                     'Rate',
                                     textAlign: TextAlign.right,
-                                    style:
-                                        TextStyle(fontWeight: FontWeight.w700),
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.w700),
                                   ),
                                 ),
                                 Expanded(
                                   child: Text(
                                     'Amount',
                                     textAlign: TextAlign.right,
-                                    style:
-                                        TextStyle(fontWeight: FontWeight.w700),
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.w700),
                                   ),
                                 ),
                               ],
@@ -412,28 +465,27 @@ class PurchaseFormPage extends StatefulWidget {
   final PurchaseFormMode mode;
   final String? initialVoucherId;
   final bool embedded;
-  final void Function(String voucherId)? onRequestEditVoucher;
+  final ValueChanged<String>? onRequestEditVoucher;
+  final String? productId;   // 👈 nullable, optional
+  final String? storeId;     // 👈 nullable, optional
 
   const PurchaseFormPage({
-    Key? key,
+    super.key,
     this.mode = PurchaseFormMode.newPurchase,
     this.initialVoucherId,
     this.embedded = false,
     this.onRequestEditVoucher,
-  }) : super(key: key);
+    this.productId,
+    this.storeId,
+  });
+  
 
   @override
   State<PurchaseFormPage> createState() => _PurchaseFormPageState();
 }
 
 class _PurchaseFormPageState extends State<PurchaseFormPage> {
-  final DataPersistenceService _persistenceService = DataPersistenceService();
-  final BusinessContextService _businessContextService =
-      BusinessContextService();
-  static const String _purchaseStorageKey = 'purchase_vouchers';
-  static const String _accountsStorageKey = 'accounts';
-  static const String _productsStorageKey = 'products';
-  static const String _storesStorageKey = 'stores';
+  final ApiClient _apiClient = ApiClient();
 
   final TextEditingController _invoiceSearchController =
       TextEditingController();
@@ -443,7 +495,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   final TextEditingController _cashPaidController =
       TextEditingController(text: '0');
 
-  final TextEditingController _qtyController = TextEditingController(text: '0');
+  final TextEditingController _qtyController =
+      TextEditingController(text: '0');
   final TextEditingController _packingController =
       TextEditingController(text: '0');
   final TextEditingController _piecesController =
@@ -476,6 +529,9 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   DateTime? _listFromDate;
   DateTime? _listToDate;
 
+  // Account filter for the list view (null = show all accounts)
+  String? _listAccountFilter;
+
   static const _historyActionView = 'view';
   static const _historyActionEdit = 'edit';
   static const _historyActionDelete = 'delete';
@@ -500,17 +556,47 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     }
 
     final initialVoucherId = widget.initialVoucherId?.trim();
+
+    // EDIT MODE: fetch the full voucher (with line items) from the detail
+    // endpoint. The list endpoint (/purchases) does NOT include Items.
+    if (initialVoucherId != null &&
+        initialVoucherId.isNotEmpty &&
+        widget.mode == PurchaseFormMode.edit) {
+      final full = await _fetchVoucherById(initialVoucherId);
+      if (full != null && mounted) {
+        final idx = _vouchers.indexWhere((v) => v.id == full.id);
+        setState(() {
+          if (idx != -1) {
+            _vouchers[idx] = full;
+          } else {
+            _vouchers.add(full);
+          }
+        });
+        _loadVoucherAt(
+          _vouchers.indexWhere((v) => v.id == full.id),
+          forceUnlock: true,
+        );
+        return;
+      }
+      debugPrint(
+        '[PurchaseEdit] Detail fetch failed for $initialVoucherId — '
+        'falling back to list entry.',
+      );
+    }
+
+    // Fallback: use whatever the list endpoint gave us.
     if (initialVoucherId != null && initialVoucherId.isNotEmpty) {
       final index =
           _vouchers.indexWhere((voucher) => voucher.id == initialVoucherId);
       if (index != -1) {
-        _loadVoucherAt(index);
+        _loadVoucherAt(index,
+            forceUnlock: widget.mode == PurchaseFormMode.edit);
         return;
       }
     }
 
     if (widget.mode == PurchaseFormMode.newPurchase ||
-      widget.mode == PurchaseFormMode.purchaseReturn ||
+        widget.mode == PurchaseFormMode.purchaseReturn ||
         widget.mode == PurchaseFormMode.order) {
       _resetFormForNew();
     } else if (_vouchers.isNotEmpty) {
@@ -520,93 +606,128 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     }
   }
 
+  // Fetch a single voucher with full details (including Items).
+  Future<PurchaseVoucher?> _fetchVoucherById(String id) async {
+    try {
+      final data = await _apiClient.get('/purchases/$id');
+      debugPrint('[PurchaseEdit] Raw detail for $id: $data');
+
+      if (data is Map) {
+        return PurchaseVoucher.fromJson(Map<String, dynamic>.from(data));
+      }
+      if (data is List && data.isNotEmpty && data.first is Map) {
+        return PurchaseVoucher.fromJson(
+          Map<String, dynamic>.from(data.first as Map),
+        );
+      }
+    } catch (e) {
+      debugPrint('[PurchaseEdit] Detail fetch failed for $id: $e');
+    }
+    return null;
+  }
+
   Future<void> _loadMasterData() async {
-    final accountsKey =
-        await _businessContextService.scopedKey(_accountsStorageKey);
-    final productsKey =
-        await _businessContextService.scopedKey(_productsStorageKey);
-    final storesKey =
-        await _businessContextService.scopedKey(_storesStorageKey);
+    try {
+      final data = await _apiClient.get('/stores');
+      final loadedStores = (data as List)
+          .map((json) => Map<String, dynamic>.from(json as Map))
+          .map((json) => {
+                'id': (json['StoreID'] ?? '').toString(),
+                'name': (json['Name'] ?? '').toString(),
+                'location': (json['Location'] ?? '').toString(),
+              })
+          .toList();
 
-    final loadedAccounts =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      accountsKey,
-      (json) => json,
-    );
+      if (!mounted) {
+        return;
+      }
 
-    final loadedProducts =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      productsKey,
-      (json) => json,
-    );
-
-    final loadedStores =
-        await _persistenceService.loadList<Map<String, dynamic>>(
-      storesKey,
-      (json) => json,
-    );
-
-    // Fallback to base keys if scoped records are empty.
-    final fallbackAccounts =
-        loadedAccounts.isEmpty && accountsKey != _accountsStorageKey
-            ? await _persistenceService.loadList<Map<String, dynamic>>(
-                _accountsStorageKey,
-                (json) => json,
-              )
-            : loadedAccounts;
-
-    final fallbackProducts =
-        loadedProducts.isEmpty && productsKey != _productsStorageKey
-            ? await _persistenceService.loadList<Map<String, dynamic>>(
-                _productsStorageKey,
-                (json) => json,
-              )
-            : loadedProducts;
-
-    final fallbackStores =
-        loadedStores.isEmpty && storesKey != _storesStorageKey
-            ? await _persistenceService.loadList<Map<String, dynamic>>(
-                _storesStorageKey,
-                (json) => json,
-              )
-            : loadedStores;
-
-    if (!mounted) {
-      return;
+      setState(() {
+        _storesData = loadedStores;
+      });
+    } catch (_) {
+      // Stores are a best-effort dropdown; keep going even if this fails.
     }
 
-    setState(() {
-      _accounts = fallbackAccounts;
-      _products = fallbackProducts;
-      _storesData = fallbackStores;
-    });
+    await _loadAccounts();
+    await _loadProducts();
+  }
+
+  Future<void> _loadAccounts() async {
+    try {
+      final data = await _apiClient.get('/accounts');
+      final loadedAccounts = (data as List)
+          .map((json) =>
+              Account.fromApi(Map<String, dynamic>.from(json as Map)))
+          .map((account) => <String, dynamic>{
+                'id': account.id,
+                'accountName': account.accountName,
+                'address': account.address,
+                'openingBalance': account.openingBalance,
+              })
+          .toList();
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _accounts = loadedAccounts;
+      });
+    } on ApiException catch (_) {
+      // Keep whatever accounts are already loaded if the API call fails.
+    }
+  }
+
+  Future<void> _loadProducts() async {
+    try {
+      final data = await _apiClient.get('/products');
+      
+      // 👇 ADD THIS LINE
+      debugPrint('RAW API PRODUCTS: $data'); 
+      
+      final loadedProducts = (data as List)
+          .map((json) => Product.fromApi(Map<String, dynamic>.from(json as Map)))
+          .map((product) => <String, dynamic>{
+                'id': product.id,
+                'productName': product.productName,
+                'packing': product.packing,
+                'purchasePrice': product.purchasePrice,
+                'company': product.company,
+              })
+          .toList();
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _products = loadedProducts;
+      });
+    } on ApiException catch (_) {
+      // Keep whatever products are already loaded if the API call fails.
+    }
   }
 
   Future<void> _loadVouchers() async {
-    final vouchersKey =
-        await _businessContextService.scopedKey(_purchaseStorageKey);
-    final loadedVouchers = await _persistenceService.loadList<PurchaseVoucher>(
-      vouchersKey,
-      (json) => PurchaseVoucher.fromJson(json),
-    );
+    try {
+      final data = await _apiClient.get('/purchases');
+      final loadedVouchers = (data as List)
+          .map((json) =>
+              PurchaseVoucher.fromJson(Map<String, dynamic>.from(json as Map)))
+          .toList();
 
-    if (!mounted) {
-      return;
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        // API returns DESC (newest first). Reverse to show oldest first.
+        _vouchers = loadedVouchers.reversed.toList();
+      });
+    } on ApiException catch (_) {
+      // Keep whatever vouchers are already loaded if the API call fails.
     }
-
-    setState(() {
-      _vouchers = loadedVouchers;
-    });
-  }
-
-  Future<void> _saveVouchers() async {
-    final vouchersKey =
-        await _businessContextService.scopedKey(_purchaseStorageKey);
-    await _persistenceService.saveList<PurchaseVoucher>(
-      vouchersKey,
-      _vouchers,
-      (voucher) => voucher.toJson(),
-    );
   }
 
   List<String> get _accountNames {
@@ -626,19 +747,11 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   }
 
   List<String> get _stores {
-    final storesFromMaster = _storesData
+    return _storesData
         .map((item) => (item['name'] as String?)?.trim() ?? '')
-        .where((name) => name.isNotEmpty);
-
-    // Keep compatibility with previously saved product-company based store values.
-    final storesFromProducts = _products
-        .map((item) => (item['company'] as String?)?.trim() ?? '')
-        .where((name) => name.isNotEmpty);
-
-    return {
-      ...storesFromMaster,
-      ...storesFromProducts,
-    }.toList();
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .toList();
   }
 
   Map<String, dynamic>? _findAccount(String name) {
@@ -662,8 +775,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   }
 
   void _resetFormForNew() {
-    // Assign controller texts outside setState to prevent listener-triggered
-    // nested setState calls (e.g. _rebuildSummary via _discountController).
     _notesController.text = '';
     _discountController.text = '0';
     _cashPaidController.text = '0';
@@ -689,10 +800,10 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
 
   String _generateNextInvoiceNo() {
     final prefix = widget.mode == PurchaseFormMode.order
-      ? 'POR'
-      : widget.mode == PurchaseFormMode.purchaseReturn
-        ? 'PR'
-        : 'PUR';
+        ? 'POR'
+        : widget.mode == PurchaseFormMode.purchaseReturn
+            ? 'PR'
+            : 'PUR';
     var max = 0;
     for (final voucher in _vouchers) {
       final text = voucher.invoiceNo.trim();
@@ -709,29 +820,33 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   }
 
   String _getPageTitle() {
-    switch (widget.mode) {
-      case PurchaseFormMode.newPurchase:
-        return 'New Purchase';
-      case PurchaseFormMode.purchaseReturn:
-        return 'Purchase Return';
-      case PurchaseFormMode.history:
-        return 'Purchase History';
-      case PurchaseFormMode.invoices:
-        return 'Purchase Invoices';
-      case PurchaseFormMode.order:
-        return 'Purchase Order';
-    }
+  switch (widget.mode) {
+    case PurchaseFormMode.newPurchase:
+      return 'New Purchase';
+    case PurchaseFormMode.purchaseReturn:
+      return 'Purchase Return';
+    case PurchaseFormMode.history:
+      return 'Purchase History';
+    case PurchaseFormMode.invoices:
+      return 'Purchase Invoices';
+    case PurchaseFormMode.order:
+      return 'Purchase Order';
+    case PurchaseFormMode.edit:
+      return _isReturnInvoice ? 'Edit Purchase Return' : 'Edit Purchase';
   }
+}
+
 
   String _getFormHeaderTitle() {
-    if (widget.mode == PurchaseFormMode.order) {
-      return 'Purchase Order';
-    }
-    if (widget.mode == PurchaseFormMode.purchaseReturn) {
-      return 'Purchase Return';
-    }
-    return 'Purchase';
+  if (widget.mode == PurchaseFormMode.order) {
+    return 'Purchase Order';
   }
+  if (_isReturnInvoice) {
+    return 'Purchase Return';   // <-- now covers edit-mode returns too
+  }
+  return 'Purchase';
+}
+
 
   void _calculateLineAmount() {
     final qty = int.tryParse(_qtyController.text.trim()) ?? 0;
@@ -765,6 +880,17 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     return _netAmount - _cashPaid;
   }
 
+   /// True if the invoice currently loaded in the form (or being created)
+  /// is a purchase return.
+  bool get _isReturnInvoice {
+    if (widget.mode == PurchaseFormMode.purchaseReturn) return true;
+    if (_currentVoucherIndex >= 0 && _currentVoucherIndex < _vouchers.length) {
+      return _vouchers[_currentVoucherIndex].isReturn;
+    }
+    return _invoiceNo.startsWith('PR-');
+  }
+
+
   Future<void> _pickDate() async {
     final pickedDate = await showDatePicker(
       context: context,
@@ -795,8 +921,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     final selected = productName == null ? null : _findProduct(productName);
     final packing = (selected?['packing'] ?? '').toString();
     final rate = _toDouble(selected?['purchasePrice']);
-    // Set controller texts OUTSIDE setState — changing them inside setState
-    // triggers TextField.setState listeners, causing a nested setState crash.
     _packingController.text = packing.isEmpty ? '0' : packing;
     _rateController.text = rate.toStringAsFixed(2);
     _calculateLineAmount();
@@ -825,8 +949,34 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
       return;
     }
 
+    // 1. Find the Product and Store
+    final selectedProduct = _findProduct(_selectedProduct!);
+    
+    Map<String, dynamic>? selectedStore;
+    for (final s in _storesData) {
+      if ((s['name'] ?? '').toString() == _selectedStore) {
+        selectedStore = s;
+        break;
+      }
+    }
+
+    // 2. 🚨 CRITICAL FIX: Validate IDs before adding to grid
+    final productId = selectedProduct?['id']?.toString();
+    if (productId == null || productId.isEmpty || productId == '0') {
+      _showSnack('Error: The selected product does not have a valid ID. Please check product data.');
+      return;
+    }
+
+    final storeId = selectedStore?['id']?.toString();
+    if (storeId == null || storeId.isEmpty || storeId == '0') {
+      _showSnack('Error: The selected store does not have a valid ID.');
+      return;
+    }
+
     final item = PurchaseLineItem(
       id: DateTime.now().millisecondsSinceEpoch.toString(),
+      productId: productId, // Now guaranteed to be valid
+      storeId: storeId,     // Now guaranteed to be valid
       storeName: _selectedStore!,
       productName: _selectedProduct!,
       qtyPacks: qty,
@@ -836,10 +986,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
       amount: qty * rate,
     );
 
-    // Capture editing index before reset so it can be used inside setState.
     final editingIndex = _editingLineIndex;
 
-    // Reset item editor OUTSIDE setState to avoid nested setState via controller listeners.
     _selectedProduct = null;
     _editingLineIndex = null;
     _qtyController.text = '0';
@@ -849,9 +997,7 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     _amountController.text = '0';
 
     setState(() {
-      if (editingIndex != null &&
-          editingIndex >= 0 &&
-          editingIndex < _lineItems.length) {
+      if (editingIndex != null && editingIndex >= 0 && editingIndex < _lineItems.length) {
         _lineItems[editingIndex] = item;
       } else {
         _lineItems.add(item);
@@ -861,7 +1007,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
 
   void _editLine(int index) {
     final item = _lineItems[index];
-    // Set controller texts OUTSIDE setState to avoid nested setState via listeners.
     _qtyController.text = item.qtyPacks.toString();
     _packingController.text = item.packing;
     _piecesController.text = item.pieces.toString();
@@ -875,7 +1020,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   }
 
   void _deleteLine(int index) {
-    // If we were editing this line, reset the item editor OUTSIDE setState.
     final wasEditing = _editingLineIndex == index;
     if (wasEditing) {
       _selectedProduct = null;
@@ -890,56 +1034,175 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
       _lineItems.removeAt(index);
     });
   }
+String? _storeIdByName(String? name) {
+    if (name == null) return null;
+    final target = name.trim();
+    if (target.isEmpty) return null;
+    for (final s in _storesData) {
+      final sName = (s['name'] ?? '').toString().trim();
+      if (sName == target) {
+        final id = s['id']?.toString();
+        if (id != null && id.isNotEmpty) return id;
+      }
+    }
+    return null;
+  }
 
+  // ── _savePurchase (calls the helper) ──
   Future<void> _savePurchase() async {
-    if (_currentVoucherIndex >= 0 &&
-        _currentVoucherIndex < _vouchers.length &&
-        _vouchers[_currentVoucherIndex].isPosted) {
-      _showSnack('This invoice is posted and locked for editing.');
-      return;
+  // ---------- Local state resolution ----------
+  final isEditing =
+      _currentVoucherIndex >= 0 && _currentVoucherIndex < _vouchers.length;
+  final editingId = isEditing ? _vouchers[_currentVoucherIndex].id : null;
+
+  // ---------- Guards ----------
+  final isEditingPosted =
+      isEditing && _vouchers[_currentVoucherIndex].isPosted;
+  if (isEditingPosted && widget.mode != PurchaseFormMode.edit) {
+    _showSnack('This invoice is posted and locked for editing.');
+    return;
+  }
+
+  if (_selectedAccount == null || _selectedAccount!.trim().isEmpty) {
+    _showSnack('Please select account');
+    return;
+  }
+
+  if (_selectedStore == null || _selectedStore!.trim().isEmpty) {
+    _showSnack('Please select a store for the invoice');
+    return;
+  }
+
+  if (_lineItems.isEmpty) {
+    _showSnack('Please add at least one item');
+    return;
+  }
+
+  // ---------- Resolve header IDs ----------
+  final account = _findAccount(_selectedAccount!);
+  final acctId = account?['id']?.toString();
+  if (acctId == null || acctId.isEmpty) {
+    _showSnack('Selected account could not be resolved. Please re-select it.');
+    return;
+  }
+
+  final headerStoreId = _storeIdByName(_selectedStore);
+  if (headerStoreId == null) {
+    _showSnack('Selected store could not be resolved. Please re-select it.');
+    return;
+  }
+
+  // ---------- Resolve each line item ----------
+  final itemsPayload = <Map<String, dynamic>>[];
+  for (final item in _lineItems) {
+    // 🚨 We no longer look up by name here. We use the ID saved in the item!
+    if (item.productId.isEmpty || item.productId == '0') {
+       _showSnack('Item "${item.productName}" is missing a Product ID. Remove and re-add it.');
+       return;
     }
 
-    if (_selectedAccount == null || _selectedAccount!.trim().isEmpty) {
-      _showSnack('Please select account');
-      return;
+    if (item.storeId.isEmpty || item.storeId == '0') {
+       _showSnack('Item "${item.productName}" is missing a Store ID. Remove and re-add it.');
+       return;
     }
 
-    if (_lineItems.isEmpty) {
-      _showSnack('Please add at least one item');
-      return;
+    // Only include a line id when it's a real server UUID.
+    final isRealServerId =
+        item.id.isNotEmpty && int.tryParse(item.id) == null && item.id.length <= 36;
+
+    itemsPayload.add(<String, dynamic>{
+      if (isRealServerId) 'id': item.id,
+      'storeId': item.storeId,
+      'storeName': item.storeName,
+      'productId': item.productId,
+      'qtyPacks': item.qtyPacks,
+      'packing': item.packing,
+      'pieces': item.pieces,
+      'rate': item.rate,
+      'amount': item.amount,
+    });
+  }
+
+
+// ---------- Build request body ----------
+final body = <String, dynamic>{
+  'invoiceNo': _invoiceNo,
+  'date': _selectedDate.toIso8601String(),
+  'acctId': acctId,                  // string UUID  ✅
+  'storeId': headerStoreId,          // string UUID  ✅
+  'storeName': _selectedStore,
+  'items': itemsPayload,
+  'notes': _notesController.text.trim(),
+  'discount': _discount,
+  'cashPaid': _cashPaid,
+  'dtcr': _isReturnInvoice ? 'DT' : 'CR',
+};
+
+  debugPrint('[PurchaseSave] isEditing=$isEditing editingId=$editingId');
+  debugPrint('[PurchaseSave] body=$body');
+
+  // ---------- Fire request ----------
+  try {
+    dynamic saved;
+    if (isEditing && editingId != null && editingId.isNotEmpty) {
+      debugPrint('[PurchaseSave] → PUT /purchases/$editingId');
+      saved = await _apiClient.put('/purchases/$editingId', body: body);
+    } else {
+      debugPrint('[PurchaseSave] → POST /purchases');
+      saved = await _apiClient.post('/purchases', body: body);
     }
 
-    final voucher = PurchaseVoucher(
-      id: _currentVoucherIndex >= 0
-          ? _vouchers[_currentVoucherIndex].id
-          : DateTime.now().millisecondsSinceEpoch.toString(),
-      invoiceNo: _invoiceNo,
-      date: _selectedDate,
-      accountName: _selectedAccount!,
-      address: _address,
-      previousBalance: _previousBalance,
-      storeName: _selectedStore ?? '',
-      items: List<PurchaseLineItem>.from(_lineItems),
-      notes: _notesController.text.trim(),
-      discount: _discount,
-      cashPaid: _cashPaid,
-      isReturn: widget.mode == PurchaseFormMode.purchaseReturn,
-    );
+    // ---------- Parse response ----------
+    Map<String, dynamic> savedMap = const {};
+    if (saved is Map) {
+      savedMap = Map<String, dynamic>.from(saved);
+    } else if (saved is List && saved.isNotEmpty && saved.first is Map) {
+      savedMap = Map<String, dynamic>.from(saved.first as Map);
+    }
+
+    final savedId = (savedMap['id'] ?? savedMap['InvoiceID'])?.toString();
+    final actualInvoiceNo =
+        (savedMap['invoiceNo'] ?? savedMap['InvoiceNo'])?.toString();
+
+    debugPrint(
+        '[PurchaseSave] parsed savedId=$savedId invoiceNo=$actualInvoiceNo');
 
     setState(() {
-      if (_currentVoucherIndex >= 0 &&
-          _currentVoucherIndex < _vouchers.length) {
-        _vouchers[_currentVoucherIndex] = voucher;
-      } else {
-        _vouchers.add(voucher);
-        _currentVoucherIndex = _vouchers.length - 1;
-      }
       _isEditMode = false;
+      if (actualInvoiceNo != null && actualInvoiceNo.isNotEmpty) {
+        _invoiceNo = actualInvoiceNo;
+      }
     });
 
-    await _saveVouchers();
-    _showSnack('Purchase saved successfully');
+    // ---------- Refresh list & reload full detail ----------
+    await _loadVouchers();
+    if (!mounted) return;
+
+    if (savedId != null && savedId.isNotEmpty) {
+      final idx = _vouchers.indexWhere((v) => v.id == savedId);
+      if (idx != -1) {
+        setState(() {
+          _currentVoucherIndex = idx;
+        });
+        final fresh = await _fetchVoucherById(savedId);
+        if (fresh != null && mounted) {
+          setState(() {
+            _vouchers[idx] = fresh;
+          });
+          _loadVoucherAt(idx, forceUnlock: true);
+        }
+      }
+    }
+
+    _showSnack(isEditing
+        ? 'Purchase updated successfully'
+        : 'Purchase saved successfully');
+  } catch (e, st) {
+    debugPrint('[PurchaseSave] ERROR: $e\n$st');
+    _showSnack('Failed to save purchase: $e');
   }
+}
+
 
   void _cancelChanges() {
     if (_currentVoucherIndex >= 0 && _currentVoucherIndex < _vouchers.length) {
@@ -984,6 +1247,14 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     setState(() {
       _listFromDate = null;
       _listToDate = null;
+    });
+  }
+
+  void _clearAllListFilters() {
+    setState(() {
+      _listFromDate = null;
+      _listToDate = null;
+      _listAccountFilter = null;
     });
   }
 
@@ -1033,19 +1304,20 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     _loadVoucherAt(index);
   }
 
-  void _loadVoucherAt(int index) {
+  void _loadVoucherAt(int index, {bool forceUnlock = false}) {
     if (index < 0 || index >= _vouchers.length) {
       return;
     }
 
     final voucher = _vouchers[index];
-    if (voucher.isPosted) {
+
+    // Posted invoices are locked by default; edit mode from the Day Book
+    // intentionally opens them for correction via forceUnlock.
+    if (voucher.isPosted && !forceUnlock) {
       _showSnack('This invoice is posted and locked for editing.');
       return;
     }
 
-    // Assign controller texts outside setState to prevent listener-triggered
-    // nested setState calls (e.g. _rebuildSummary via _discountController).
     _notesController.text = voucher.notes;
     _discountController.text = voucher.discount.toStringAsFixed(2);
     _cashPaidController.text = voucher.cashPaid.toStringAsFixed(2);
@@ -1067,14 +1339,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
       _isEditMode = true;
       _selectedProduct = null;
       _editingLineIndex = null;
-
-      if (_selectedAccount != null &&
-          !_accountNames.contains(_selectedAccount)) {
-        _selectedAccount = null;
-      }
-      if (_selectedStore != null && !_stores.contains(_selectedStore)) {
-        _selectedStore = null;
-      }
     });
   }
 
@@ -1145,11 +1409,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   }
 
   Future<void> _openVoucherForEdit(PurchaseVoucher voucher) async {
-    if (voucher.isPosted) {
-      _showSnack('This invoice is posted and locked for editing.');
-      return;
-    }
-
     if (widget.onRequestEditVoucher != null) {
       widget.onRequestEditVoucher!(voucher.id);
       return;
@@ -1158,50 +1417,67 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PurchaseFormPage(
-          mode: PurchaseFormMode.newPurchase,
+          mode: PurchaseFormMode.edit,
           initialVoucherId: voucher.id,
         ),
       ),
     );
 
     await _loadVouchers();
-    if (mounted) {
+    if (mounted) setState(() {});
+  }
+
+ Future<void> _deleteVoucher(PurchaseVoucher voucher) async {
+  if (voucher.isPosted) {
+    _showSnack('Posted invoices cannot be deleted.');
+    return;
+  }
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Delete Invoice'),
+      content: Text(
+        'Delete ${voucher.invoiceNo}? This action cannot be undone.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: Colors.red),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+
+  if (confirmed != true || !mounted) return;
+
+  try {
+    debugPrint('[PurchaseDelete] DELETE /purchases/${voucher.id}');
+    await _apiClient.delete('/purchases/${voucher.id}');
+
+    await _loadVouchers();
+    if (!mounted) return;
+
+    // If we deleted the voucher currently loaded in the form, reset.
+    if (_currentVoucherIndex >= 0 &&
+        _currentVoucherIndex < _vouchers.length &&
+        _vouchers[_currentVoucherIndex].id == voucher.id) {
+      _resetFormForNew();
+    } else {
       setState(() {});
     }
+
+    _showSnack('Invoice deleted');
+  } catch (e, st) {
+    debugPrint('[PurchaseDelete] ERROR: $e\n$st');
+    _showSnack('Failed to delete invoice: $e');
   }
-
-  Future<void> _deleteVoucher(PurchaseVoucher voucher) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete Invoice'),
-        content:
-            Text('Delete ${voucher.invoiceNo}? This action cannot be undone.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true || !mounted) {
-      return;
-    }
-
-    setState(() {
-      _vouchers.removeWhere((item) => item.id == voucher.id);
-    });
-    await _saveVouchers();
-    if (mounted) {
-      _showSnack('Invoice deleted');
-    }
-  }
+}
 
   Future<void> _handleHistoryAction(
       String action, PurchaseVoucher voucher) async {
@@ -1241,17 +1517,56 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     super.dispose();
   }
 
+  Widget _statusBadge(bool isPosted) {
+    final Color bg =
+        isPosted ? const Color(0xffe6f4ea) : const Color(0xfffff4e5);
+    final Color border =
+        isPosted ? const Color(0xff34a853) : const Color(0xfff29900);
+    final Color fg =
+        isPosted ? const Color(0xff1e7e34) : const Color(0xffb45309);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(3),
+        border: Border.all(color: border),
+      ),
+      child: Text(
+        isPosted ? 'POSTED' : 'UNPOSTED',
+        style: TextStyle(
+          fontSize: 9,
+          fontWeight: FontWeight.bold,
+          letterSpacing: 0.3,
+          color: fg,
+        ),
+      ),
+    );
+  }
+
   Widget _buildListView() {
     final pageTitle = _getPageTitle();
 
-    // Orders stay separate; normal purchase reports include purchases and returns.
-    final filtered = (widget.mode == PurchaseFormMode.order
-        ? _vouchers.where((v) => v.invoiceNo.startsWith('POR-'))
-        : widget.mode == PurchaseFormMode.purchaseReturn
-          ? _vouchers.where((v) => v.isReturn)
-          : _vouchers.where((v) =>
-            !v.invoiceNo.startsWith('POR-')))
-        .where((v) {
+    List<PurchaseVoucher> filtered;
+    if (widget.mode == PurchaseFormMode.order) {
+      filtered =
+          _vouchers.where((v) => v.invoiceNo.startsWith('POR-')).toList();
+    } else if (widget.mode == PurchaseFormMode.purchaseReturn) {
+      filtered = _vouchers.where((v) => v.isReturn).toList();
+    } else if (widget.mode == PurchaseFormMode.history) {
+      filtered = _vouchers.toList();
+    } else {
+      filtered = _vouchers
+          .where((v) => !v.invoiceNo.startsWith('POR-') && !v.isReturn)
+          .toList();
+    }
+
+    if (_listAccountFilter != null && _listAccountFilter!.isNotEmpty) {
+      filtered =
+          filtered.where((v) => v.accountName == _listAccountFilter).toList();
+    }
+
+    filtered = filtered.where((v) {
       final voucherDate = DateTime(v.date.year, v.date.month, v.date.day);
       if (_listFromDate != null && voucherDate.isBefore(_listFromDate!)) {
         return false;
@@ -1263,18 +1578,43 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     }).toList();
 
     double signedValue(PurchaseVoucher voucher, double value) =>
-      voucher.isReturn ? -value : value;
+        voucher.isReturn ? -value : value;
 
     final grandTotalAmount = filtered.fold<double>(
-      0, (sum, voucher) => sum + signedValue(voucher, voucher.totalAmount));
+        0, (sum, voucher) => sum + signedValue(voucher, voucher.totalAmount));
     final grandDiscount = filtered.fold<double>(
-      0, (sum, voucher) => sum + signedValue(voucher, voucher.discount));
+        0, (sum, voucher) => sum + signedValue(voucher, voucher.discount));
     final grandNetAmount = filtered.fold<double>(
-      0, (sum, voucher) => sum + signedValue(voucher, voucher.netAmount));
+        0, (sum, voucher) => sum + signedValue(voucher, voucher.netAmount));
     final grandCashPaid = filtered.fold<double>(
-      0, (sum, voucher) => sum + signedValue(voucher, voucher.cashPaid));
+        0, (sum, voucher) => sum + signedValue(voucher, voucher.cashPaid));
     final grandBalance = filtered.fold<double>(
-      0, (sum, voucher) => sum + signedValue(voucher, voucher.balance));
+        0, (sum, voucher) => sum + signedValue(voucher, voucher.balance));
+
+    final purchasesOnly = filtered.where((v) => !v.isReturn).toList();
+    final returnsOnly = filtered.where((v) => v.isReturn).toList();
+
+    final totalPurchasesAmount =
+        purchasesOnly.fold<double>(0, (sum, v) => sum + v.totalAmount);
+    final totalPurchasesDiscount =
+        purchasesOnly.fold<double>(0, (sum, v) => sum + v.discount);
+    final totalPurchasesNet =
+        purchasesOnly.fold<double>(0, (sum, v) => sum + v.netAmount);
+    final totalPurchasesPaid =
+        purchasesOnly.fold<double>(0, (sum, v) => sum + v.cashPaid);
+    final totalPurchasesBalance =
+        purchasesOnly.fold<double>(0, (sum, v) => sum + v.balance);
+
+    final totalReturnsAmount =
+        returnsOnly.fold<double>(0, (sum, v) => sum + v.totalAmount);
+    final totalReturnsDiscount =
+        returnsOnly.fold<double>(0, (sum, v) => sum + v.discount);
+    final totalReturnsNet =
+        returnsOnly.fold<double>(0, (sum, v) => sum + v.netAmount);
+    final totalReturnsPaid =
+        returnsOnly.fold<double>(0, (sum, v) => sum + v.cashPaid);
+    final totalReturnsBalance =
+        returnsOnly.fold<double>(0, (sum, v) => sum + v.balance);
 
     Widget textCell(
       String text, {
@@ -1316,69 +1656,162 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
       );
     }
 
+    final accountFilterOptions = <String>['All Accounts', ..._accountNames];
+    final selectedAccountLabel =
+        _listAccountFilter == null ? 'All Accounts' : _listAccountFilter!;
+
+    final hasAnyFilter = _listFromDate != null ||
+        _listToDate != null ||
+        _listAccountFilter != null;
+
+    final isMobileList = Responsive.isMobile(context);
+
+    final totalBadge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xffe0f2fe),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: const Color(0xffbae6fd)),
+      ),
+      child: Text(
+        'Total Invoices: ${filtered.length}',
+        style: const TextStyle(
+          fontWeight: FontWeight.w700,
+          fontSize: 12,
+          color: Color(0xff0369a1),
+        ),
+      ),
+    );
+
     final filterRow = Padding(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'FROM',
-            style: TextStyle(
-              fontWeight: FontWeight.w600,
-              fontSize: 11,
-              color: Colors.grey.shade600,
-              letterSpacing: 0.4,
+          Expanded(
+            child: Wrap(
+              spacing: 14,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'FROM',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11,
+                        color: Colors.grey.shade600,
+                        letterSpacing: 0.4,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _dateFilterButton(
+                      label: _listFromDate == null
+                          ? 'Any date'
+                          : _listFromDate!.toIso8601String().split('T').first,
+                      onTap: () => _pickListDate(isFrom: true),
+                    ),
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'TO',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11,
+                        color: Colors.grey.shade600,
+                        letterSpacing: 0.4,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _dateFilterButton(
+                      label: _listToDate == null
+                          ? 'Any date'
+                          : _listToDate!.toIso8601String().split('T').first,
+                      onTap: () => _pickListDate(isFrom: false),
+                    ),
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'ACCOUNT',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11,
+                        color: Colors.grey.shade600,
+                        letterSpacing: 0.4,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 220),
+                        child: Container(
+                          height: 34,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            border: Border.all(color: const Color(0xffc4c8cf)),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              value: selectedAccountLabel,
+                              isDense: true,
+                              isExpanded: true,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xff2f3340),
+                              ),
+                              items: accountFilterOptions
+                                  .map(
+                                    (acc) => DropdownMenuItem<String>(
+                                      value: acc,
+                                      child: Text(
+                                        acc,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: (value) {
+                                setState(() {
+                                  if (value == null ||
+                                      value == 'All Accounts') {
+                                    _listAccountFilter = null;
+                                  } else {
+                                    _listAccountFilter = value;
+                                  }
+                                });
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (hasAnyFilter)
+                  TextButton.icon(
+                    onPressed: _clearAllListFilters,
+                    icon: const Icon(Icons.clear, size: 16),
+                    label: const Text('Clear'),
+                  ),
+                if (isMobileList) totalBadge,
+              ],
             ),
           ),
-          const SizedBox(width: 6),
-          _dateFilterButton(
-            label: _listFromDate == null
-                ? 'Any date'
-                : _listFromDate!.toIso8601String().split('T').first,
-            onTap: () => _pickListDate(isFrom: true),
-          ),
-          const SizedBox(width: 14),
-          Text(
-            'TO',
-            style: TextStyle(
-              fontWeight: FontWeight.w600,
-              fontSize: 11,
-              color: Colors.grey.shade600,
-              letterSpacing: 0.4,
-            ),
-          ),
-          const SizedBox(width: 6),
-          _dateFilterButton(
-            label: _listToDate == null
-                ? 'Any date'
-                : _listToDate!.toIso8601String().split('T').first,
-            onTap: () => _pickListDate(isFrom: false),
-          ),
-          if (_listFromDate != null || _listToDate != null) ...[
+          if (!isMobileList) ...[
             const SizedBox(width: 8),
-            TextButton.icon(
-              onPressed: _clearListDateFilter,
-              icon: const Icon(Icons.clear, size: 16),
-              label: const Text('Clear'),
-            ),
+            totalBadge,
           ],
-          const Spacer(),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xffe0f2fe),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: const Color(0xffbae6fd)),
-            ),
-            child: Text(
-              'Total Invoices: ${filtered.length}',
-              style: const TextStyle(
-                fontWeight: FontWeight.w700,
-                fontSize: 12,
-                color: Color(0xff0369a1),
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -1391,7 +1824,18 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
               ? const Center(child: Text('No records found'))
               : Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Column(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      const minTableWidth = 1000.0;
+                      final tableWidth = constraints.maxWidth > minTableWidth
+                          ? constraints.maxWidth
+                          : minTableWidth;
+                      return SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        primary: false,
+                        child: SizedBox(
+                          width: tableWidth,
+                          child: Column(
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -1403,46 +1847,27 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                         ),
                         child: Row(
                           children: [
-                            textCell(
-                              'Invoice',
-                              flex: 2,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Account',
-                              flex: 2,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Date',
-                              flex: 2,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Total Amount',
-                              align: TextAlign.right,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Discount',
-                              align: TextAlign.right,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Net Amount',
-                              align: TextAlign.right,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Cash Paid',
-                              align: TextAlign.right,
-                              weight: FontWeight.w700,
-                            ),
-                            textCell(
-                              'Balance',
-                              align: TextAlign.right,
-                              weight: FontWeight.w700,
-                            ),
+                            textCell('Invoice',
+                                flex: 2, weight: FontWeight.w700),
+                            textCell('Account',
+                                flex: 2, weight: FontWeight.w700),
+                            textCell('Date',
+                                flex: 2, weight: FontWeight.w700),
+                            textCell('Total Amount',
+                                align: TextAlign.right,
+                                weight: FontWeight.w700),
+                            textCell('Discount',
+                                align: TextAlign.right,
+                                weight: FontWeight.w700),
+                            textCell('Net Amount',
+                                align: TextAlign.right,
+                                weight: FontWeight.w700),
+                            textCell('Cash Paid',
+                                align: TextAlign.right,
+                                weight: FontWeight.w700),
+                            textCell('Balance',
+                                align: TextAlign.right,
+                                weight: FontWeight.w700),
                             const SizedBox(width: 40),
                           ],
                         ),
@@ -1457,21 +1882,87 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                             final voucher = filtered[index];
                             final dateStr =
                                 voucher.date.toIso8601String().split('T').first;
+
+                            final bool isReturnRow = voucher.isReturn;
+                            final Color rowBgColor = isReturnRow
+                                ? const Color(0xfffff0f0)
+                                : Colors.white;
+                            final Color rowBorderColor = isReturnRow
+                                ? const Color(0xfff5a3a3)
+                                : const Color(0xffe2e6ee);
+
                             return Container(
                               padding: const EdgeInsets.symmetric(
                                   vertical: 8, horizontal: 6),
                               decoration: BoxDecoration(
-                                color: Colors.white,
+                                color: rowBgColor,
                                 borderRadius: BorderRadius.circular(6),
-                                border:
-                                    Border.all(color: const Color(0xffe2e6ee)),
+                                border: Border.all(color: rowBorderColor),
                               ),
                               child: Row(
                                 children: [
-                                  textCell(
-                                    voucher.invoiceNo,
+                                  if (isReturnRow)
+                                    Container(
+                                      width: 3,
+                                      height: 28,
+                                      margin:
+                                          const EdgeInsets.only(right: 6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xffd32f2f),
+                                        borderRadius:
+                                            BorderRadius.circular(2),
+                                      ),
+                                    ),
+                                  Expanded(
                                     flex: 2,
-                                    weight: FontWeight.w600,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6),
+                                      child: Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              voucher.invoiceNo,
+                                              overflow:
+                                                  TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w600,
+                                                color: Color(0xff2f3340),
+                                              ),
+                                            ),
+                                          ),
+                                          if (voucher.isReturn) ...[
+                                            const SizedBox(width: 6),
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 4,
+                                                      vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    const Color(0xffffcdd2),
+                                                borderRadius:
+                                                    BorderRadius.circular(3),
+                                                border: Border.all(
+                                                    color: const Color(
+                                                        0xffd32f2f)),
+                                              ),
+                                              child: const Text(
+                                                'RETURN',
+                                                style: TextStyle(
+                                                  fontSize: 9,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Color(0xffb71c1c),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                          const SizedBox(width: 6),
+                                          _statusBadge(voucher.isPosted),
+                                        ],
+                                      ),
+                                    ),
                                   ),
                                   textCell(voucher.accountName, flex: 2),
                                   textCell(dateStr, flex: 2),
@@ -1496,7 +1987,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                                       icon: const Icon(Icons.more_vert),
                                       tooltip: 'Invoice actions',
                                       onSelected: (action) =>
-                                          _handleHistoryAction(action, voucher),
+                                          _handleHistoryAction(
+                                              action, voucher),
                                       itemBuilder: (context) => const [
                                         PopupMenuItem<String>(
                                           value: _historyActionView,
@@ -1524,7 +2016,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                                           child: ListTile(
                                             dense: true,
                                             contentPadding: EdgeInsets.zero,
-                                            leading: Icon(Icons.delete_outline,
+                                            leading: Icon(
+                                                Icons.delete_outline,
                                                 size: 18),
                                             title: Text('Delete'),
                                           ),
@@ -1534,7 +2027,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                                           child: ListTile(
                                             dense: true,
                                             contentPadding: EdgeInsets.zero,
-                                            leading: Icon(Icons.print_outlined,
+                                            leading: Icon(
+                                                Icons.print_outlined,
                                                 size: 18),
                                             title: Text('Print'),
                                           ),
@@ -1557,44 +2051,112 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                           borderRadius: BorderRadius.circular(6),
                           border: Border.all(color: const Color(0xff9fd5b0)),
                         ),
-                        child: Row(
+                        child: Column(
                           children: [
-                            textCell(
-                              'Grand Total',
-                              flex: 6,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
+                            if (_listAccountFilter != null) ...[
+                              Row(
+                                children: [
+                                  textCell(
+                                    'Account: $_listAccountFilter',
+                                    flex: 9,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20),
+                                  ),
+                                  const SizedBox(width: 40),
+                                ],
+                              ),
+                              const Divider(
+                                  color: Color(0xff9fd5b0), height: 16),
+                            ],
+                            Row(
+                              children: [
+                                textCell(
+                                  'Total Purchases',
+                                  flex: 6,
+                                  weight: FontWeight.w700,
+                                  color: const Color(0xff1b5e20),
+                                ),
+                                amountCell(totalPurchasesAmount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(totalPurchasesDiscount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(totalPurchasesNet,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(totalPurchasesPaid,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(totalPurchasesBalance,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                const SizedBox(width: 40),
+                              ],
                             ),
-                            amountCell(
-                              grandTotalAmount,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                textCell(
+                                  'Total Purchase Returns',
+                                  flex: 6,
+                                  weight: FontWeight.w700,
+                                  color: const Color(0xffb71c1c),
+                                ),
+                                amountCell(totalReturnsAmount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xffb71c1c)),
+                                amountCell(totalReturnsDiscount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xffb71c1c)),
+                                amountCell(totalReturnsNet,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xffb71c1c)),
+                                amountCell(totalReturnsPaid,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xffb71c1c)),
+                                amountCell(totalReturnsBalance,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xffb71c1c)),
+                                const SizedBox(width: 40),
+                              ],
                             ),
-                            amountCell(
-                              grandDiscount,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
+                            const Divider(
+                                color: Color(0xff9fd5b0), height: 16),
+                            Row(
+                              children: [
+                                textCell(
+                                  'Net Grand Total',
+                                  flex: 6,
+                                  weight: FontWeight.w700,
+                                  color: const Color(0xff1b5e20),
+                                ),
+                                amountCell(grandTotalAmount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(grandDiscount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(grandNetAmount,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(grandCashPaid,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                amountCell(grandBalance,
+                                    weight: FontWeight.w700,
+                                    color: const Color(0xff1b5e20)),
+                                const SizedBox(width: 40),
+                              ],
                             ),
-                            amountCell(
-                              grandNetAmount,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
-                            ),
-                            amountCell(
-                              grandCashPaid,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
-                            ),
-                            amountCell(
-                              grandBalance,
-                              weight: FontWeight.w700,
-                              color: const Color(0xff1b5e20),
-                            ),
-                            const SizedBox(width: 40),
                           ],
                         ),
                       ),
                     ],
+                  ),
+                        ),
+                      );
+                    },
                   ),
                 ),
         ),
@@ -1603,7 +2165,6 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     if (widget.embedded) {
       return listBody;
     }
-
     return Scaffold(
       appBar: AppBar(title: Text(pageTitle)),
       body: listBody,
@@ -1613,8 +2174,9 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
   @override
   Widget build(BuildContext context) {
     if (widget.mode != PurchaseFormMode.newPurchase &&
-      widget.mode != PurchaseFormMode.purchaseReturn &&
-      widget.mode != PurchaseFormMode.order) {
+        widget.mode != PurchaseFormMode.purchaseReturn &&
+        widget.mode != PurchaseFormMode.order &&
+        widget.mode != PurchaseFormMode.edit) {
       return _buildListView();
     }
 
@@ -1627,7 +2189,9 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
 
     final formBody = SingleChildScrollView(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.all(
+          Responsive.value(context, mobile: 8.0, tablet: 12.0, desktop: 16.0),
+        ),
         child: Card(
           elevation: 1.5,
           margin: EdgeInsets.zero,
@@ -1641,19 +2205,60 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
               color: const Color(0xffececcf),
               borderRadius: BorderRadius.circular(4),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      formHeaderTitle,
-                      style: const TextStyle(
-                        fontSize: 31,
-                        fontWeight: FontWeight.w500,
-                        color: Color(0xff2f3340),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final maxWidth = constraints.maxWidth;
+                final narrow = maxWidth < 900;
+                final headerTitle = Text(
+                  formHeaderTitle,
+                  style: TextStyle(
+                    fontSize: narrow ? 22 : 31,
+                    fontWeight: FontWeight.w500,
+                    color: const Color(0xff2f3340),
+                  ),
+                );
+                final findButton = SizedBox(
+                  height: 34,
+                  child: ElevatedButton.icon(
+                    onPressed: _findInvoice,
+                    icon: const Icon(Icons.search, size: 16),
+                    label: const Text('Find'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xff8f5af7),
+                      foregroundColor: Colors.black,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(3),
                       ),
                     ),
+                  ),
+                );
+                return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (narrow) ...[
+                  headerTitle,
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 34,
+                          child: TextField(
+                            controller: _invoiceSearchController,
+                            decoration:
+                                _baseInputDecoration(hintText: 'Invoice No'),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      findButton,
+                    ],
+                  ),
+                ] else
+                Row(
+                  children: [
+                    headerTitle,
                     const Spacer(),
                     SizedBox(
                       width: 240,
@@ -1665,22 +2270,7 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                       ),
                     ),
                     const SizedBox(width: 10),
-                    SizedBox(
-                      height: 34,
-                      child: ElevatedButton.icon(
-                        onPressed: _findInvoice,
-                        icon: const Icon(Icons.search, size: 16),
-                        label: const Text('Find'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xff8f5af7),
-                          foregroundColor: Colors.black,
-                          elevation: 0,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                        ),
-                      ),
-                    ),
+                    findButton,
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -1718,8 +2308,9 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+                _fieldRow(
+                  narrow: narrow,
+                  maxWidth: maxWidth,
                   children: [
                     Expanded(
                       child: _labeledField(
@@ -1730,8 +2321,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                               child: Container(
                                 height: 34,
                                 alignment: Alignment.centerLeft,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 8),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8),
                                 decoration: BoxDecoration(
                                   color: const Color(0xfff7f7f7),
                                   border: Border.all(
@@ -1751,15 +2342,18 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                               child: ElevatedButton(
                                 onPressed: _pickDate,
                                 style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xfff7941d),
+                                  backgroundColor:
+                                      const Color(0xfff7941d),
                                   foregroundColor: Colors.white,
                                   padding: EdgeInsets.zero,
                                   shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(3),
+                                    borderRadius:
+                                        BorderRadius.circular(3),
                                   ),
                                 ),
-                                child:
-                                    const Icon(Icons.calendar_today, size: 16),
+                                child: const Icon(
+                                    Icons.calendar_today,
+                                    size: 16),
                               ),
                             ),
                           ],
@@ -1773,17 +2367,20 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                         label: 'ACCOUNT:',
                         child: Container(
                           height: 34,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 8),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            border: Border.all(color: const Color(0xffc4c8cf)),
+                            border: Border.all(
+                                color: const Color(0xffc4c8cf)),
                             borderRadius: BorderRadius.circular(3),
                           ),
                           child: DropdownButtonHideUnderline(
                             child: DropdownButton<String>(
-                              value: accountOptions.contains(_selectedAccount)
-                                  ? _selectedAccount
-                                  : null,
+                              value:
+                                  accountOptions.contains(_selectedAccount)
+                                      ? _selectedAccount
+                                      : null,
                               isExpanded: true,
                               hint: const Text('Select Account'),
                               items: accountOptions
@@ -1829,8 +2426,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                             alignment: Alignment.centerLeft,
                             child: Text(
                               _previousBalance.toStringAsFixed(2),
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w600),
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w600),
                             ),
                           ),
                         ),
@@ -1839,18 +2436,21 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+                _fieldRow(
+                  narrow: narrow,
+                  maxWidth: maxWidth,
                   children: [
                     Expanded(
                       child: _labeledField(
                         label: 'STORE',
                         child: Container(
                           height: 34,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 8),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            border: Border.all(color: const Color(0xffc4c8cf)),
+                            border: Border.all(
+                                color: const Color(0xffc4c8cf)),
                             borderRadius: BorderRadius.circular(3),
                           ),
                           child: DropdownButtonHideUnderline(
@@ -1885,17 +2485,20 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                         label: 'SELECT PRODUCT:',
                         child: Container(
                           height: 34,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 8),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            border: Border.all(color: const Color(0xffc4c8cf)),
+                            border: Border.all(
+                                color: const Color(0xffc4c8cf)),
                             borderRadius: BorderRadius.circular(3),
                           ),
                           child: DropdownButtonHideUnderline(
                             child: DropdownButton<String>(
-                              value: productOptions.contains(_selectedProduct)
-                                  ? _selectedProduct
-                                  : null,
+                              value:
+                                  productOptions.contains(_selectedProduct)
+                                      ? _selectedProduct
+                                      : null,
                               isExpanded: true,
                               hint: const Text('Select Product'),
                               items: productOptions
@@ -1975,8 +2578,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                             borderRadius: BorderRadius.circular(3),
                           ),
                         ),
-                        child:
-                            Text(_editingLineIndex == null ? 'Add' : 'Update'),
+                        child: Text(
+                            _editingLineIndex == null ? 'Add' : 'Update'),
                       ),
                     ),
                   ],
@@ -2002,76 +2605,52 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                         ),
                         columns: const [
                           DataColumn(
-                            label: Text(
-                              'StoreName',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('StoreName',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Product',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Product',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Qty',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Qty',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Packing',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Packing',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Pcs',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Pcs',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Rate',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Rate',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Amount',
-                              style: TextStyle(
-                                color: Color(0xff1e67b3),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Amount',
+                                style: TextStyle(
+                                    color: Color(0xff1e67b3),
+                                    fontWeight: FontWeight.w700)),
                           ),
                           DataColumn(
-                            label: Text(
-                              'Actions',
-                              style: TextStyle(
-                                color: Color(0xff2f3340),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                            label: Text('Actions',
+                                style: TextStyle(
+                                    color: Color(0xff2f3340),
+                                    fontWeight: FontWeight.w700)),
                           ),
                         ],
                         rows: _lineItems.isEmpty
@@ -2097,19 +2676,22 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                                     cells: [
                                       DataCell(Text(item.storeName)),
                                       DataCell(Text(item.productName)),
-                                      DataCell(Text(item.qtyPacks.toString())),
+                                      DataCell(
+                                          Text(item.qtyPacks.toString())),
                                       DataCell(Text(item.packing)),
-                                      DataCell(Text(item.pieces.toString())),
                                       DataCell(
-                                          Text(item.rate.toStringAsFixed(2))),
-                                      DataCell(
-                                          Text(item.amount.toStringAsFixed(2))),
+                                          Text(item.pieces.toString())),
+                                      DataCell(Text(
+                                          item.rate.toStringAsFixed(2))),
+                                      DataCell(Text(
+                                          item.amount.toStringAsFixed(2))),
                                       DataCell(
                                         Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
                                             IconButton(
-                                              onPressed: () => _editLine(index),
+                                              onPressed: () =>
+                                                  _editLine(index),
                                               icon: const Icon(Icons.edit,
                                                   size: 18),
                                               color: Colors.blue,
@@ -2135,12 +2717,9 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      flex: 2,
-                      child: Column(
+                _splitRow(
+                  narrow: narrow,
+                  left: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
@@ -2166,89 +2745,100 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
                                 onPressed: _goFirst,
                                 icon: Icons.first_page,
                                 label: '',
-                                backgroundColor: const Color(0xff6e7897),
+                                backgroundColor:
+                                    const Color(0xff6e7897),
                               ),
                               _actionButton(
                                 onPressed: _goPrevious,
                                 icon: Icons.chevron_left,
                                 label: '',
-                                backgroundColor: const Color(0xff6e7897),
+                                backgroundColor:
+                                    const Color(0xff6e7897),
                               ),
                               _actionButton(
                                 onPressed: _goNext,
                                 icon: Icons.chevron_right,
                                 label: '',
-                                backgroundColor: const Color(0xff6e7897),
+                                backgroundColor:
+                                    const Color(0xff6e7897),
                               ),
                               _actionButton(
                                 onPressed: _goLast,
                                 icon: Icons.last_page,
                                 label: '',
-                                backgroundColor: const Color(0xff6e7897),
+                                backgroundColor:
+                                    const Color(0xff6e7897),
                               ),
                               _actionButton(
                                 onPressed: () => _startNewPurchase(),
                                 icon: Icons.note_add,
                                 label: 'New',
-                                backgroundColor: const Color(0xffb08bf6),
+                                backgroundColor:
+                                    const Color(0xffb08bf6),
                               ),
                               _actionButton(
                                 onPressed: _currentVoucherIndex >= 0
-                                    ? () => _loadVoucherAt(_currentVoucherIndex)
+                                    ? () => _loadVoucherAt(
+                                        _currentVoucherIndex)
                                     : null,
                                 icon: Icons.edit,
                                 label: 'Edit',
-                                backgroundColor: const Color(0xff8791a3),
+                                backgroundColor:
+                                    const Color(0xff8791a3),
                               ),
                               _actionButton(
                                 onPressed: _printVoucher,
                                 icon: Icons.print,
                                 label: 'Print',
-                                backgroundColor: const Color(0xfff2b366),
+                                backgroundColor:
+                                    const Color(0xfff2b366),
                               ),
                               _actionButton(
                                 onPressed: _savePurchase,
                                 icon: Icons.save,
                                 label: 'Save',
-                                backgroundColor: const Color(0xff2fb04f),
+                                backgroundColor:
+                                    const Color(0xff2fb04f),
                               ),
                               _actionButton(
                                 onPressed: _cancelChanges,
                                 icon: Icons.refresh,
                                 label: 'Cancel',
-                                backgroundColor: const Color(0xfff08315),
+                                backgroundColor:
+                                    const Color(0xfff08315),
                               ),
                             ],
                           ),
                         ],
                       ),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
+                  right: Column(
                         children: [
                           _summaryField(
-                              'TOTAL AMOUNT', _totalAmount.toStringAsFixed(2),
+                              'TOTAL AMOUNT',
+                              _totalAmount.toStringAsFixed(2),
                               readOnly: true),
                           const SizedBox(height: 8),
                           _summaryEditableField(
                               'DISCOUNT', _discountController),
                           const SizedBox(height: 8),
                           _summaryField(
-                              'NET AMOUNT', _netAmount.toStringAsFixed(2),
+                              'NET AMOUNT',
+                              _netAmount.toStringAsFixed(2),
                               readOnly: true),
                           const SizedBox(height: 8),
                           _summaryEditableField(
                               'CASH PAID', _cashPaidController),
                           const SizedBox(height: 8),
-                          _summaryField('BALANCE', _balance.toStringAsFixed(2),
+                          _summaryField(
+                              'BALANCE',
+                              _balance.toStringAsFixed(2),
                               readOnly: true),
                         ],
                       ),
-                    ),
-                  ],
                 ),
               ],
+            );
+              },
             ),
           ),
         ),
@@ -2289,6 +2879,64 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     );
   }
 
+  Widget _fieldRow({
+    required bool narrow,
+    required double maxWidth,
+    required List<Widget> children,
+  }) {
+    if (!narrow) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: children,
+      );
+    }
+
+    const spacing = 8.0;
+    final columns = maxWidth >= 640 ? 4 : (maxWidth >= 420 ? 3 : 2);
+    final cellWidth = (maxWidth - spacing * (columns - 1)) / columns;
+    final cells = <Widget>[];
+    for (final w in children) {
+      Widget? cell;
+      if (w is Expanded) {
+        cell = w.child;
+      } else if (w is SizedBox && w.child != null) {
+        cell = w.height != null
+            ? SizedBox(height: w.height, child: w.child)
+            : w.child;
+      }
+      if (cell != null) {
+        cells.add(SizedBox(width: cellWidth, child: cell));
+      }
+    }
+    return Wrap(
+      spacing: spacing,
+      runSpacing: 12,
+      crossAxisAlignment: WrapCrossAlignment.end,
+      children: cells,
+    );
+  }
+
+  Widget _splitRow({
+    required bool narrow,
+    required Widget left,
+    required Widget right,
+  }) {
+    if (narrow) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [left, const SizedBox(height: 14), right],
+      );
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(flex: 2, child: left),
+        const SizedBox(width: 14),
+        Expanded(child: right),
+      ],
+    );
+  }
+
   Widget _numberField(TextEditingController controller) {
     return TextField(
       controller: controller,
@@ -2315,7 +2963,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     );
   }
 
-  Widget _summaryField(String label, String value, {required bool readOnly}) {
+  Widget _summaryField(String label, String value,
+      {required bool readOnly}) {
     return Row(
       children: [
         Expanded(
@@ -2343,7 +2992,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
     );
   }
 
-  Widget _summaryEditableField(String label, TextEditingController controller) {
+  Widget _summaryEditableField(
+      String label, TextEditingController controller) {
     return Row(
       children: [
         Expanded(
@@ -2357,7 +3007,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
           width: 170,
           child: TextField(
             controller: controller,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            keyboardType:
+                const TextInputType.numberWithOptions(decimal: true),
             decoration: _baseInputDecoration(),
           ),
         ),
@@ -2381,7 +3032,8 @@ class _PurchaseFormPageState extends State<PurchaseFormPage> {
           backgroundColor: backgroundColor,
           foregroundColor: Colors.white,
           elevation: 0,
-          padding: EdgeInsets.symmetric(horizontal: label.isEmpty ? 8 : 10),
+          padding:
+              EdgeInsets.symmetric(horizontal: label.isEmpty ? 8 : 10),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(3),
           ),
